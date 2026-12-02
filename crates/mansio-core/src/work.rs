@@ -27,11 +27,13 @@ pub enum WorkEvent {
     Retried,
     /// The item was published to `dead`, past the attempt cap.
     Dead,
+    /// The holder gave it back without using an attempt.
+    Released,
 }
 
 impl WorkEvent {
     /// Every transition, in the order a healthy item meets them.
-    pub const ALL: [WorkEvent; 7] = [
+    pub const ALL: [WorkEvent; 8] = [
         WorkEvent::Claimed,
         WorkEvent::Extended,
         WorkEvent::Acked,
@@ -39,6 +41,7 @@ impl WorkEvent {
         WorkEvent::Expired,
         WorkEvent::Retried,
         WorkEvent::Dead,
+        WorkEvent::Released,
     ];
 
     /// The CloudEvents `type` of the fact: `mansio.work.claimed` and so on.
@@ -52,6 +55,7 @@ impl WorkEvent {
             WorkEvent::Expired => "mansio.work.expired",
             WorkEvent::Retried => "mansio.work.retried",
             WorkEvent::Dead => "mansio.work.dead",
+            WorkEvent::Released => "mansio.work.released",
         }
     }
 
@@ -147,6 +151,9 @@ pub struct WorkFact {
     /// `failed` and `expired` with [`Next::Retry`]: when it is republished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<Timestamp>,
+    /// `released` with a wait: when the item may be claimed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimable_at: Option<Timestamp>,
 }
 
 impl WorkFact {
@@ -166,6 +173,7 @@ impl WorkFact {
             reason: None,
             next: None,
             retry_at: None,
+            claimable_at: None,
         }
     }
 }

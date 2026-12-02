@@ -72,6 +72,8 @@ fn local_work_settings() -> WorkSettings {
         recovery_log: Duration::from_secs(60),
         snapshot_interval: Duration::from_secs(1),
         owner_ttl: Duration::ZERO,
+        release_max_in_a_row: 2,
+        release_delay_max: Duration::from_secs(60),
     }
 }
 
@@ -837,6 +839,51 @@ impl Target {
         ensure!(
             status == StatusCode::OK,
             "work_fail answered {status}: {response}"
+        );
+        Ok(serde_json::from_value(response)?)
+    }
+
+    /// `work_release`, with a reason and, if given, the seconds to wait.
+    pub async fn release(
+        &self,
+        queue: &str,
+        item: &str,
+        consumer: &str,
+        lease: &str,
+        reason: &str,
+        seconds: Option<u64>,
+    ) -> anyhow::Result<(StatusCode, Value)> {
+        let uri = self.tenant_uri(&format!("work/{queue}/items/{item}/release"));
+        let mut body = json!({ "lease_id": lease, "consumer": consumer, "reason": reason });
+        if let Some(seconds) = seconds {
+            body["seconds"] = json!(seconds);
+        }
+        self.authed(Method::POST, &uri, Some(&body)).await
+    }
+
+    /// Release a claim, which must be accepted: the `released` fact, or the
+    /// `failed` one past the limit of releases in a row.
+    pub async fn release_claim(
+        &self,
+        queue: &str,
+        claim: &Claimed,
+        reason: &str,
+        seconds: Option<u64>,
+    ) -> anyhow::Result<Published> {
+        let item = item_of(claim)?;
+        let (status, response) = self
+            .release(
+                queue,
+                &item,
+                claim.consumer.as_str(),
+                &claim.lease_id.to_string(),
+                reason,
+                seconds,
+            )
+            .await?;
+        ensure!(
+            status == StatusCode::OK,
+            "work_release answered {status}: {response}"
         );
         Ok(serde_json::from_value(response)?)
     }

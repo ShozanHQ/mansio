@@ -1136,9 +1136,30 @@ impl Engine {
     ) -> Result<Published, ApiError> {
         let mut held = self.lock(tenant).await?;
         let now = self.clock.now_millis();
+        self.fail_held(&mut held, tenant, queue, item, holder, reason, now)
+            .await
+    }
+
+    /// Give back as failed an item `holder` holds in the locked state, at
+    /// `now`: the body of [`Engine::work_fail`], which a release past the
+    /// cap uses too.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the state, the item and the holder"
+    )]
+    async fn fail_held(
+        &self,
+        held: &mut TenantState,
+        tenant: &TenantId,
+        queue: &Segment,
+        item: &ItemId,
+        holder: Holder<'_>,
+        reason: &str,
+        now: i64,
+    ) -> Result<Published, ApiError> {
         let principal = holder.principal;
         let (fact, next, due) = {
-            let open = open_item(&held, queue, item)?;
+            let open = open_item(held, queue, item)?;
             let lease = held_lease(open, holder, now)?;
             let (next, retry_at) = self.decide(open.attempt(), now);
             let mut data = lease_fact(queue, open, lease);
@@ -1150,16 +1171,74 @@ impl Engine {
                 .work(tenant, WorkEvent::Failed, principal, now, item, &data)?;
             (fact, next, retry_at.unwrap_or(now))
         };
-        let stored = self.append(&mut held, fact).await?;
+        let stored = self.append(held, fact).await?;
         held.queue_mut(queue)
             .set_phase(item, Phase::Backoff { due, next });
         if next == Next::Dead {
             // The item is already out of the caller's hands; if the dead
             // letter cannot be written now, the timer writes it.
-            if let Err(error) = self.advance(&mut held, tenant, queue, item, now).await {
+            if let Err(error) = self.advance(held, tenant, queue, item, now).await {
                 warn!(%tenant, %queue, %item, ?error, "dead lettering will be retried");
             }
         }
+        Ok(stored)
+    }
+
+    /// Give an item back without using an attempt. Only the holder, naming
+    /// the consumer and presenting the lease id, may. The item keeps its
+    /// place and its attempt, and is claimable at once, or after `wait`,
+    /// which is capped at `MANSIO_RELEASE_DELAY_MAX_SECONDS`. A release that
+    /// would pass `MANSIO_RELEASE_MAX_IN_A_ROW` releases of the attempt is a
+    /// fail instead, as [`Engine::work_fail`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::work_ack`].
+    pub async fn work_release(
+        &self,
+        tenant: &TenantId,
+        queue: &Segment,
+        item: &ItemId,
+        holder: Holder<'_>,
+        reason: &str,
+        wait: Option<Duration>,
+    ) -> Result<Published, ApiError> {
+        let mut held = self.lock(tenant).await?;
+        let now = self.clock.now_millis();
+        let principal = holder.principal;
+        let wait = wait
+            .unwrap_or(Duration::ZERO)
+            .min(self.settings.release_delay_max);
+        let due = (!wait.is_zero()).then(|| now.saturating_add(millis(wait)));
+        let (count, mut data) = {
+            let open = open_item(&held, queue, item)?;
+            let lease = held_lease(open, holder, now)?;
+            (
+                open.releases.saturating_add(1),
+                lease_fact(queue, open, lease),
+            )
+        };
+        if count > self.settings.release_max_in_a_row {
+            let reason = format!("released {count} times in a row: {reason}");
+            return self
+                .fail_held(&mut held, tenant, queue, item, holder, &reason, now)
+                .await;
+        }
+        data.reason = Some(reason.to_owned());
+        data.claimable_at = due.map(timestamp).transpose()?;
+        let fact = self
+            .facts
+            .work(tenant, WorkEvent::Released, principal, now, item, &data)?;
+        let stored = self.append(&mut held, fact).await?;
+        let q = held.queue_mut(queue);
+        q.set_phase(
+            item,
+            match due {
+                Some(due) => Phase::Released { due },
+                None => Phase::Ready,
+            },
+        );
+        q.set_releases(item, count);
         Ok(stored)
     }
 
@@ -1565,6 +1644,14 @@ impl Engine {
         let Some(item) = held.queues.get(queue).and_then(|q| q.get(id)) else {
             return Ok(());
         };
+        if let Phase::Released { due } = item.phase {
+            // The wait after a release is over: claimable again, with nothing
+            // to publish or record.
+            if due <= now {
+                held.queue_mut(queue).set_phase(id, Phase::Ready);
+            }
+            return Ok(());
+        }
         if let Phase::Backoff { due, next } = item.phase {
             if due > now {
                 return Ok(());
@@ -1675,6 +1762,7 @@ fn work_state(item: &Item) -> Option<WorkState> {
         Phase::Backoff {
             next: Next::Retry, ..
         }
+        | Phase::Released { .. }
         | Phase::Owed {
             then: Then::Ready, ..
         } => Some(WorkState::Backoff),
@@ -1715,7 +1803,9 @@ fn work_item(
             view.consumer = Some(lease.consumer.clone());
             view.expires_at = Some(timestamp(lease.expires_at)?);
         }
-        Phase::Backoff { due, .. } => view.claimable_at = Some(timestamp(*due)?),
+        Phase::Backoff { due, .. } | Phase::Released { due } => {
+            view.claimable_at = Some(timestamp(*due)?);
+        }
         Phase::Owed { .. } => view.claimable_at = message.time.clone(),
         Phase::Ready => {}
     }

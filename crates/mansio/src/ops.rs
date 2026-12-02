@@ -43,6 +43,8 @@ pub enum Op {
     WorkAck,
     /// Give a claimed item back as failed.
     WorkFail,
+    /// Give a claimed item back without using an attempt.
+    WorkRelease,
     /// Claim one item, run a command for it with the lease held, and ack or
     /// fail it by how the command ended.
     WorkRun,
@@ -206,7 +208,7 @@ const ENVELOPE: [Param; 6] = [
 
 impl Op {
     /// Every operation, in the order they are listed.
-    pub const ALL: [Op; 22] = [
+    pub const ALL: [Op; 23] = [
         Op::Publish,
         Op::Poll,
         Op::Watch,
@@ -215,6 +217,7 @@ impl Op {
         Op::WorkExtend,
         Op::WorkAck,
         Op::WorkFail,
+        Op::WorkRelease,
         Op::WorkRun,
         Op::WorkList,
         Op::WorkShow,
@@ -242,6 +245,7 @@ impl Op {
             Op::WorkExtend => &["work", "extend"],
             Op::WorkAck => &["work", "ack"],
             Op::WorkFail => &["work", "fail"],
+            Op::WorkRelease => &["work", "release"],
             Op::WorkRun => &["work", "run"],
             Op::WorkList => &["work", "list"],
             Op::WorkShow => &["work", "show"],
@@ -298,6 +302,9 @@ impl Op {
             }
             Op::WorkFail => {
                 "Give an item you claimed back as failed. It is tried again after a backoff, or goes to the dead topic when its attempts are used."
+            }
+            Op::WorkRelease => {
+                "Give an item you claimed back without using an attempt: it keeps its place in the queue and can be claimed again by anyone, at once or after --seconds, which the server caps. Prints the released fact. A release past the server's limit of releases in a row counts as a fail and prints the failed fact."
             }
             Op::WorkRun => {
                 "Claim one item of a queue as work pull does, run the command after -- with the item on its standard input, extend the lease while it runs, and ack the item when the command exits 0 or fail it when it does not. Prints the envelope of the ack or the fail; nothing when there was no item or the lease was lost."
@@ -439,6 +446,23 @@ impl Op {
                     "The lease the item was claimed under.",
                 ),
                 required("reason", Kind::Text, "Why it failed."),
+            ],
+            Op::WorkRelease => vec![
+                TENANT,
+                QUEUE,
+                required("item", Kind::Text, "The item id."),
+                CONSUMER_HELD,
+                required(
+                    "lease_id",
+                    Kind::Text,
+                    "The lease the item was claimed under.",
+                ),
+                required("reason", Kind::Text, "Why it is given back."),
+                optional(
+                    "seconds",
+                    Kind::Int,
+                    "Not claimable again for this many seconds, at most the server's longest wait. Claimable at once if not given.",
+                ),
             ],
             Op::WorkList => vec![
                 TENANT,
@@ -939,6 +963,16 @@ pub async fn run(
             let reason = [("reason", json!(reason))];
             lease_call(client, op, &args, "fail", &reason, Replay::Unsafe).await
         }
+        // A release done twice is a 409 the second time: not safe to send
+        // again.
+        Op::WorkRelease => {
+            let reason = args.text("reason").context("reason is required")?;
+            let mut extra = vec![("reason", json!(reason))];
+            if let Some(seconds) = args.int("seconds") {
+                extra.push(("seconds", json!(seconds)));
+            }
+            lease_call(client, op, &args, "release", &extra, Replay::Unsafe).await
+        }
         Op::WorkList => {
             let tenant: TenantId = args.parse("tenant")?;
             let queue: Segment = args.parse("queue")?;
@@ -1164,7 +1198,7 @@ pub async fn run(
     }
 }
 
-/// `work_extend`, `work_ack` and `work_fail`: a call on an item under a lease,
+/// `work_extend`, `work_ack`, `work_fail` and `work_release`: a call on an item under a lease,
 /// naming the consumer and presenting the lease id, with whatever else the
 /// operation sends in `extra`. It prints the envelope of the transition.
 async fn lease_call(
@@ -1276,6 +1310,7 @@ mod tests {
                 "work_extend",
                 "work_ack",
                 "work_fail",
+                "work_release",
                 "work_run",
                 "work_list",
                 "work_show",

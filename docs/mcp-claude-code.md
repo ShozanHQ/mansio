@@ -52,7 +52,7 @@ empty default `mansio mcp` sees no token, refuses to start, and says so. Run
 
 The tools are the commands of `mansio`, with the same names and parameters:
 `publish`, `poll`, `work_publish`, `work_pull`, `work_extend`, `work_ack`,
-`work_fail`, `alerts_publish`, `alerts_ack`, `consumers_get`, `consumers_commit`,
+`work_fail`, `work_release`, `alerts_publish`, `alerts_ack`, `consumers_get`, `consumers_commit`,
 `principals_create`, `principals_list`, `principals_revoke`, `webhooks_create`,
 `webhooks_list`, `webhooks_delete` and `webhooks_rotate`. The last seven need the admin token and
 are refused to a credential like the one above.
@@ -101,8 +101,10 @@ between steps. A lease that ends during a step gives the item to another
 consumer while the step is still running.
 
 If it cannot do the work it calls `work_fail` with the same and a `reason`, and
-the item is offered again after a backoff. A `work_pull` that finds nothing
-returns `no output`. `wait` makes it look for that many seconds first:
+the item is offered again after a backoff. If it cannot do it now, it calls
+`work_release` with the same, a `reason` and, if the item should wait,
+`seconds`: the item is offered again without using an attempt. A `work_pull`
+that finds nothing returns `no output`. `wait` makes it look for that many seconds first:
 
 ```json
 {"tenant": "acme", "queue": "builds", "consumer": "claude-1", "wait": 20}

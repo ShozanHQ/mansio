@@ -239,7 +239,21 @@ fn newest_versions(messages: &[Stored]) -> Vec<(ItemId, &Stored)> {
 /// at the first `claimed`: a second one is the same lease given a new id by a
 /// restarted server. `prior` is the lease the item held in a snapshot, whose
 /// facts are not among `recorded`: it says when the lease began.
+///
+/// A `released` fact ends the lease it was under, so only the facts after the
+/// last one count, and `prior`, which a release among `recorded` gave back,
+/// does not.
 fn lease_of(recorded: &[&Fact], prior: Option<&Lease>, now: i64) -> Option<Lease> {
+    let (recorded, prior) = match recorded
+        .iter()
+        .rposition(|fact| fact.event == WorkEvent::Released)
+    {
+        Some(last) => (
+            recorded.get(last.saturating_add(1)..).unwrap_or_default(),
+            None,
+        ),
+        None => (recorded, prior),
+    };
     let held = |fact: &&&Fact| matches!(fact.event, WorkEvent::Claimed | WorkEvent::Extended);
     let latest = recorded.iter().rev().find(held)?;
     let claimed_at = prior.map_or_else(
@@ -264,6 +278,15 @@ fn lease_of(recorded: &[&Fact], prior: Option<&Lease>, now: i64) -> Option<Lease
             .map_or(now, |at| millis(Some(at), now)),
         claimed_at,
     })
+}
+
+/// How many of the facts are `released`.
+fn releases(recorded: &[&Fact]) -> u32 {
+    let count = recorded
+        .iter()
+        .filter(|fact| fact.event == WorkEvent::Released)
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// What the replay knows besides the logs.
@@ -308,6 +331,12 @@ impl Replay<'_> {
                     due: millis(last.data.retry_at.as_ref(), last.at),
                     next: Next::Retry,
                 },
+            },
+            WorkEvent::Released => match last.data.claimable_at.as_ref() {
+                Some(at) if millis(Some(at), last.at) > self.now => Phase::Released {
+                    due: millis(Some(at), last.at),
+                },
+                _ => Phase::Ready,
             },
         };
         Ok(Some(phase))
@@ -410,7 +439,10 @@ pub(crate) fn replay(
                 .filter(|fact| fact.data.attempt == attempt)
                 .collect();
             match context.phase(name, &item, newest, &about_this_attempt, None)? {
-                Some(phase) => queue.insert(item.clone(), newest.envelope.clone(), phase),
+                Some(phase) => {
+                    queue.insert(item.clone(), newest.envelope.clone(), phase);
+                    queue.set_releases(&item, releases(&about_this_attempt));
+                }
                 None => queue.finish(&item),
             }
             handled.insert((name.clone(), item));
@@ -439,12 +471,16 @@ pub(crate) fn replay(
             Phase::Leased(lease) => Some(lease.clone()),
             _ => None,
         };
+        let count = known.releases.saturating_add(releases(&about_this_attempt));
         let current = Stored {
             offset: 0,
             envelope: known.message.clone(),
         };
         match context.phase(name, item, &current, &about_this_attempt, prior.as_ref())? {
-            Some(phase) => queue.set_phase(item, phase),
+            Some(phase) => {
+                queue.set_phase(item, phase);
+                queue.set_releases(item, count);
+            }
             None => queue.finish(item),
         }
     }
@@ -467,6 +503,19 @@ pub(crate) fn replay(
             if matches!(phase, Phase::Owed { .. }) {
                 queue.set_phase(&id, phase);
             }
+        }
+        // An item released with a wait that a snapshot holds, and that no
+        // fact after it touched, is claimable once the wait is over, as a
+        // rebuild from offset 0 says.
+        let over: Vec<ItemId> = queue
+            .iter()
+            .filter_map(|(id, item)| match item.phase {
+                Phase::Released { due } if due <= now => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for id in over {
+            queue.set_phase(&id, Phase::Ready);
         }
     }
 

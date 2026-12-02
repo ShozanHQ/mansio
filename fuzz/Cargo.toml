@@ -90,6 +90,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "body_release"
+path = "fuzz_targets/body_release.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "record_principal"
 path = "fuzz_targets/record_principal.rs"
 test = false

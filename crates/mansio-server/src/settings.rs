@@ -129,6 +129,12 @@ pub struct WorkSettings {
     /// must be the only one on its broker. Set it on every server that shares
     /// a broker.
     pub owner_ttl: Duration,
+    /// How many times one attempt of an item may be released before a
+    /// release counts as a fail (`MANSIO_RELEASE_MAX_IN_A_ROW`).
+    pub release_max_in_a_row: u32,
+    /// The longest wait a release may ask for; a longer one is capped here
+    /// (`MANSIO_RELEASE_DELAY_MAX_SECONDS`).
+    pub release_delay_max: Duration,
 }
 
 impl Default for WorkSettings {
@@ -146,6 +152,8 @@ impl Default for WorkSettings {
             recovery_log: Duration::from_secs(60),
             snapshot_interval: Duration::from_secs(DEFAULT_SNAPSHOT_INTERVAL_SECONDS),
             owner_ttl: Duration::ZERO,
+            release_max_in_a_row: 10,
+            release_delay_max: Duration::from_secs(86_400),
         }
     }
 }
@@ -184,6 +192,15 @@ impl WorkSettings {
         }
         if self.max_attempts == 0 {
             return Err(invalid("MANSIO_MAX_ATTEMPTS", "must be at least 1"));
+        }
+        if self.release_max_in_a_row == 0 {
+            return Err(invalid("MANSIO_RELEASE_MAX_IN_A_ROW", "must be at least 1"));
+        }
+        if self.release_delay_max > MAX_LEASE {
+            return Err(invalid(
+                "MANSIO_RELEASE_DELAY_MAX_SECONDS",
+                "must be at most 315360000 (ten years)",
+            ));
         }
         if !self.owner_ttl.is_zero() && self.owner_ttl < Duration::from_secs(3) {
             return Err(invalid(
@@ -666,6 +683,14 @@ impl Settings {
                 work_defaults.snapshot_interval,
             )?,
             owner_ttl: env.seconds("MANSIO_OWNER_TTL_SECONDS", work_defaults.owner_ttl)?,
+            release_max_in_a_row: env.parse(
+                "MANSIO_RELEASE_MAX_IN_A_ROW",
+                work_defaults.release_max_in_a_row,
+            )?,
+            release_delay_max: env.seconds(
+                "MANSIO_RELEASE_DELAY_MAX_SECONDS",
+                work_defaults.release_delay_max,
+            )?,
         };
         work.validate()?;
         let expect_peers = env.parse("MANSIO_EXPECT_PEERS", DEFAULT_EXPECT_PEERS)?;
@@ -1062,6 +1087,8 @@ mod tests {
         assert_eq!(work.tick, Duration::from_millis(500));
         assert_eq!(work.recovery_log, Duration::from_secs(60));
         assert_eq!(work.snapshot_interval, Duration::from_secs(300));
+        assert_eq!(work.release_max_in_a_row, 10);
+        assert_eq!(work.release_delay_max, Duration::from_secs(86_400));
         assert_eq!(work.validate(), Ok(()));
     }
 
@@ -1080,6 +1107,8 @@ mod tests {
             ("MANSIO_IDEMPOTENCY_WINDOW_SECONDS", "90"),
             ("MANSIO_IDEMPOTENCY_MAX_KEYS", "50"),
             ("MANSIO_RECOVERY_LOG_SECONDS", "9"),
+            ("MANSIO_RELEASE_MAX_IN_A_ROW", "4"),
+            ("MANSIO_RELEASE_DELAY_MAX_SECONDS", "120"),
         ])
         .unwrap();
         assert_eq!(
@@ -1097,6 +1126,8 @@ mod tests {
                 recovery_log: Duration::from_secs(9),
                 snapshot_interval: Duration::from_secs(300),
                 owner_ttl: Duration::ZERO,
+                release_max_in_a_row: 4,
+                release_delay_max: Duration::from_secs(120),
             }
         );
     }
@@ -1219,6 +1250,8 @@ mod tests {
             ("MANSIO_TICK_MILLIS", "0"),
             ("MANSIO_LEASE_SECONDS", "soon"),
             ("MANSIO_TICK_MILLIS", "-5"),
+            ("MANSIO_RELEASE_MAX_IN_A_ROW", "0"),
+            ("MANSIO_RELEASE_DELAY_MAX_SECONDS", "315360001"),
         ] {
             let error = settings(&[
                 ("MANSIO_TOKEN", "t"),
