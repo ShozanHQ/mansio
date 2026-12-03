@@ -233,6 +233,22 @@ async fn every_command_refuses_without_a_token_and_calls_nothing() -> anyhow::Re
         vec![
             "work", "show", "--tenant", &t, "--queue", "builds", "--item", "i",
         ],
+        vec![
+            "work",
+            "release",
+            "--tenant",
+            &t,
+            "--queue",
+            "builds",
+            "--item",
+            "i",
+            "--consumer",
+            "w",
+            "--lease-id",
+            id,
+            "--reason",
+            "r",
+        ],
         vec!["mcp"],
         vec![
             "watch",
@@ -1328,6 +1344,7 @@ async fn the_mcp_server_lists_the_tools_and_pulls_and_acks_work_over_stdio() -> 
         "work_list",
         "work_publish",
         "work_pull",
+        "work_release",
         "work_show",
     ];
     expected.sort_unstable();

@@ -74,6 +74,7 @@ jobs:
           - body_extend
           - body_ack
           - body_fail
+          - body_release
           - record_principal
           - record_cursor
           - record_webhook

@@ -477,6 +477,8 @@ async fn the_settings_are_served_and_need_the_token() -> anyhow::Result<()> {
         "recovery_log_seconds",
         "snapshot_interval_seconds",
         "owner_ttl_seconds",
+        "release_max_in_a_row",
+        "release_delay_max_seconds",
         "agent_credential_ttl_seconds",
         "credential_recheck_seconds",
         "credential_sweep_seconds",
@@ -896,5 +898,185 @@ async fn the_cli_extends_a_lease_and_prints_the_fact() -> anyhow::Result<()> {
         ["claimed", "extended", "extended"]
     );
     target.ack_claim(QUEUE, &claim).await?;
+    Ok(())
+}
+
+// ---- releasing an item -----------------------------------------------------
+
+/// The one number of seconds a release asks to wait in these tests.
+const RELEASE_WAIT: u64 = 2;
+
+/// A released item keeps its attempt and its place in the queue, and another
+/// consumer claims it again at once.
+#[tokio::test]
+async fn a_released_item_is_claimed_again_at_the_same_attempt_and_place() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    let first = target.work_publish(QUEUE, &job(1)).await?.envelope;
+    target.work_publish(QUEUE, &job(2)).await?;
+    let claim = target.claim(QUEUE, "worker", SLACK).await?;
+    assert_eq!(claim.item.id, first.id);
+
+    let released = target.release_claim(QUEUE, &claim, "busy", None).await?;
+    assert_eq!(
+        released.envelope.event_type.as_str(),
+        "mansio.work.released"
+    );
+    let data = released.envelope.data.as_ref().context("data")?.value();
+    assert_eq!(data["reason"], "busy");
+    assert_eq!(data["holder"], PRINCIPAL);
+    assert_eq!(data["attempt"], 1);
+    for absent in ["next", "retry_at", "claimable_at"] {
+        assert!(data.get(absent).is_none(), "{absent} in {data}");
+    }
+
+    // Its place is before the second item's.
+    let again = target.claim(QUEUE, "another", SLACK).await?;
+    assert_eq!(again.item.item_id, claim.item.item_id);
+    assert_eq!(again.item.id, claim.item.id, "the same message");
+    assert_eq!(again.item.attempt, Some(1));
+    assert_eq!(
+        target.work_transitions().await?,
+        ["claimed", "released", "claimed"]
+    );
+    Ok(())
+}
+
+/// A release that asks to wait keeps the item from every consumer until the
+/// wait is over, and `work_show` says until when.
+#[tokio::test]
+async fn a_release_with_seconds_is_claimable_only_after_them() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    target.work_publish(QUEUE, &job(1)).await?;
+    let claim = target.claim(QUEUE, "worker", SLACK).await?;
+    let item = item_of(&claim)?;
+
+    let released_at = Instant::now();
+    let released = target
+        .release_claim(QUEUE, &claim, "busy", Some(RELEASE_WAIT))
+        .await?;
+    assert_eq!(
+        released.envelope.event_type.as_str(),
+        "mansio.work.released"
+    );
+    let data = released.envelope.data.as_ref().context("data")?.value();
+    let claimable_at = data["claimable_at"].clone();
+    assert!(claimable_at.is_string(), "claimable_at in {data}");
+
+    assert!(target.pull(QUEUE, "another").await?.is_none());
+    let uri = target.tenant_uri(&format!("work/{QUEUE}/items/{item}"));
+    let (status, shown) = target.authed(Method::GET, &uri, None).await?;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["state"], "backoff");
+    assert_eq!(shown["claimable_at"], claimable_at);
+    assert_eq!(shown["attempt"], 1);
+
+    let wait = Duration::from_secs(RELEASE_WAIT);
+    let again = target.claim(QUEUE, "another", wait + SLACK).await?;
+    assert!(
+        released_at.elapsed() >= wait,
+        "claimed after {:?}, inside the wait of {wait:?}",
+        released_at.elapsed()
+    );
+    assert_eq!(again.item.item_id, claim.item.item_id);
+    assert_eq!(again.item.attempt, Some(1));
+    Ok(())
+}
+
+/// One release more than the limit of releases in a row on one attempt is a
+/// fail; the next attempt starts its count again.
+#[tokio::test]
+async fn a_release_past_the_cap_counts_as_a_fail() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    let n = target.settings.release_max_in_a_row;
+    ensure!(
+        target.settings.max_attempts >= 2,
+        "the test needs at least two attempts"
+    );
+    target.work_publish(QUEUE, &job(1)).await?;
+
+    for _ in 0..n {
+        let claim = target.claim(QUEUE, "worker", SLACK).await?;
+        let released = target.release_claim(QUEUE, &claim, "busy", None).await?;
+        assert_eq!(
+            released.envelope.event_type.as_str(),
+            "mansio.work.released"
+        );
+        assert_eq!(claim.item.attempt, Some(1));
+    }
+    let claim = target.claim(QUEUE, "worker", SLACK).await?;
+    let failed = target.release_claim(QUEUE, &claim, "busy", None).await?;
+    assert_eq!(failed.envelope.event_type.as_str(), "mansio.work.failed");
+    let data = failed.envelope.data.as_ref().context("data")?.value();
+    assert_eq!(
+        data["reason"],
+        format!("released {} times in a row: busy", n + 1)
+    );
+    assert_eq!(data["next"], "retry");
+
+    let next = target
+        .claim(QUEUE, "worker", target.backoff(1) + SLACK)
+        .await?;
+    assert_eq!(next.item.item_id, claim.item.item_id);
+    assert_eq!(next.item.attempt, Some(2));
+    let released = target.release_claim(QUEUE, &next, "busy", None).await?;
+    assert_eq!(
+        released.envelope.event_type.as_str(),
+        "mansio.work.released",
+        "the count starts again on a new attempt"
+    );
+    Ok(())
+}
+
+/// The command line releases an item and prints the fact.
+#[tokio::test]
+async fn the_cli_releases_an_item_and_prints_the_fact() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    target.work_publish(QUEUE, &job(1)).await?;
+    let claim = target.claim(QUEUE, "worker", SLACK).await?;
+    let item = item_of(&claim)?;
+    let id = claim.lease_id.to_string();
+    let words = |lease: &str| -> Vec<String> {
+        [
+            "work",
+            "release",
+            "--tenant",
+            &target.tenant,
+            "--queue",
+            QUEUE,
+            "--item",
+            &item,
+            "--consumer",
+            "worker",
+            "--lease-id",
+            lease,
+            "--reason",
+            "busy",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    };
+
+    // A lease that is not the holder's is refused, with the reason on stderr.
+    let stranger = EventId::generate().to_string();
+    let output = run_cli(&target, words(&stranger)).await?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("403") && stderr.contains("not yours"),
+        "{stderr}"
+    );
+
+    let output = run_cli(&target, words(&id)).await?;
+    let fact = only_line(&output)?;
+    assert_eq!(fact["type"], "mansio.work.released");
+    assert_eq!(fact["itemid"], json!(item));
+    assert_eq!(fact["attempt"], 1);
+    assert_eq!(fact["data"]["reason"], "busy");
+
+    let again = target.claim(QUEUE, "another", SLACK).await?;
+    assert_eq!(again.item.item_id, claim.item.item_id);
+    assert_eq!(again.item.attempt, Some(1));
     Ok(())
 }

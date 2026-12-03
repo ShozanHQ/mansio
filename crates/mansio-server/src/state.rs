@@ -71,6 +71,9 @@ pub(crate) enum Phase {
     /// Failed or expired, waiting out its backoff. `due` is in milliseconds
     /// since the Unix epoch.
     Backoff { due: i64, next: Next },
+    /// Given back by its holder with a wait: claimable at `due`, in
+    /// milliseconds since the Unix epoch.
+    Released { due: i64 },
     /// Its new message is published, but the fact that says so is not yet
     /// recorded. It is not claimable until it is.
     Owed { fact: Box<Envelope>, then: Then },
@@ -87,6 +90,10 @@ pub(crate) struct Item {
     /// a message landed.
     order: u64,
     pub(crate) phase: Phase,
+    /// How many times the holder released the current version; a new
+    /// version starts at 0.
+    #[serde(default)]
+    pub(crate) releases: u32,
 }
 
 impl Item {
@@ -132,7 +139,7 @@ impl Finished {
 struct Timers {
     /// `(expires_at, id)` of every item in [`Phase::Leased`].
     leases: BTreeSet<(i64, ItemId)>,
-    /// `(due, id)` of every item in [`Phase::Backoff`].
+    /// `(due, id)` of every item in [`Phase::Backoff`] or [`Phase::Released`].
     backoffs: BTreeSet<(i64, ItemId)>,
     /// Every item in [`Phase::Owed`], which is due at once.
     owed: BTreeSet<ItemId>,
@@ -144,7 +151,7 @@ impl Timers {
             Phase::Leased(lease) => {
                 self.leases.insert((lease.expires_at, id.clone()));
             }
-            Phase::Backoff { due, .. } => {
+            Phase::Backoff { due, .. } | Phase::Released { due } => {
                 self.backoffs.insert((*due, id.clone()));
             }
             Phase::Owed { .. } => {
@@ -159,7 +166,7 @@ impl Timers {
             Phase::Leased(lease) => {
                 self.leases.remove(&(lease.expires_at, id.clone()));
             }
-            Phase::Backoff { due, .. } => {
+            Phase::Backoff { due, .. } | Phase::Released { due } => {
                 self.backoffs.remove(&(*due, id.clone()));
             }
             Phase::Owed { .. } => {
@@ -367,6 +374,7 @@ impl Queue {
                 message,
                 order,
                 phase,
+                releases: 0,
             },
         );
     }
@@ -408,6 +416,14 @@ impl Queue {
             self.positions.insert(order, id.clone());
             item.message = message;
             item.order = order;
+            item.releases = 0;
+        }
+    }
+
+    /// Set how many times the holder released the item's current version.
+    pub(crate) fn set_releases(&mut self, id: &ItemId, count: u32) {
+        if let Some(item) = self.items.get_mut(id) {
+            item.releases = count;
         }
     }
 }
@@ -856,6 +872,11 @@ mod tests {
         );
         assert!(due(&queue, 29).is_empty());
         assert_eq!(due(&queue, 30), [(Due::Advance, 30, a.to_string())]);
+
+        // A release with a wait is due when the wait ends.
+        queue.set_phase(&a, Phase::Released { due: 40 });
+        assert!(due(&queue, 39).is_empty());
+        assert_eq!(due(&queue, 40), [(Due::Advance, 40, a.to_string())]);
 
         // An item that owes a fact is due at once.
         let (_, fact) = message(3);

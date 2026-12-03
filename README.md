@@ -331,7 +331,7 @@ and `mansio work pull --help` list them.
 | `work run` | The envelope of the ack or the fail it sent. Nothing when there was no item, the lease was lost, or the ack or the fail was not answered. |
 | `work list` | One page as one line: `{"items", "next"}`, the live items of a queue in publish order. `next` is the next page's `--after`, and is left out on the last page. |
 | `work show` | One work item: a live one with its envelope, a finished one as `{"item_id", "state": "finished"}`. |
-| `work extend`, `work ack`, `work fail`, `alerts ack` | The envelope of the transition. For `work extend` it is the `extended` fact, and `data.expires_at` is where the lease now ends. |
+| `work extend`, `work ack`, `work fail`, `work release`, `alerts ack` | The envelope of the transition. For `work extend` it is the `extended` fact, and `data.expires_at` is where the lease now ends. A `work release` past `MANSIO_RELEASE_MAX_IN_A_ROW` releases of one attempt counts as a fail and prints the `failed` fact. |
 | `principals create` | `{"principal", "credential"}`: the credential is shown this once. |
 | `principals list`, `webhooks list` | One principal, or webhook, a line. |
 | `principals revoke`, `webhooks delete` | The principal, or webhook. |
@@ -349,7 +349,8 @@ mansio publish --tenant acme --topic facts.build --type build.finished \
 
 # A worker: claim, then ack or fail with what the claim printed. Work that
 # takes longer than the lease extends it first, again and again, so that
-# nobody else is given the item.
+# nobody else is given the item. A worker that cannot take the item now
+# releases it, which uses no attempt.
 mansio work pull --tenant acme --queue builds --consumer worker-1 --wait 30
 mansio work extend --tenant acme --queue builds --item ITEMID \
   --consumer worker-1 --lease-id LEASEID [--seconds 600]
@@ -357,6 +358,8 @@ mansio work ack  --tenant acme --queue builds --item ITEMID \
   --consumer worker-1 --lease-id LEASEID
 mansio work fail --tenant acme --queue builds --item ITEMID \
   --consumer worker-1 --lease-id LEASEID --reason "out of memory"
+mansio work release --tenant acme --queue builds --item ITEMID \
+  --consumer worker-1 --lease-id LEASEID --reason "out of capacity" [--seconds 600]
 
 # The same worker in one line: claim, run the script with the item on its
 # standard input, extend the lease while it runs, then ack or fail.
@@ -495,7 +498,7 @@ or not JSON is a JSON-RPC parse error and does not end the server.
 | Tool | |
 |---|---|
 | `publish`, `poll` | Publish to a topic; read a topic. |
-| `work_publish`, `work_pull`, `work_extend`, `work_ack`, `work_fail`, `work_list`, `work_show` | Work items. `work_pull` takes `wait` seconds, and `work_extend` takes `seconds`. `work_list` takes `state`, `after` and `count`. |
+| `work_publish`, `work_pull`, `work_extend`, `work_ack`, `work_fail`, `work_release`, `work_list`, `work_show` | Work items. `work_pull` takes `wait` seconds, and `work_extend` takes `seconds`. `work_release` takes a `reason` and, to wait before the item is offered again, `seconds`. `work_list` takes `state`, `after` and `count`. |
 | `alerts_publish`, `alerts_ack` | Alerts. |
 | `consumers_get`, `consumers_commit` | Where a named consumer stands. |
 | `principals_create`, `principals_list`, `principals_revoke` | Credentials, with the admin token. |
@@ -589,7 +592,7 @@ messages route, which refuses `work.<queue>` and the topics mansio writes
 itself: `facts.work`, `facts.alert`, `facts.principal`, `facts.webhook` and
 `dead`. The
 operations are `work_publish`, `work_pull`, `work_extend`, `work_ack`,
-`work_fail`, and two reads, `work_list` and `work_show`.
+`work_fail`, `work_release`, and two reads, `work_list` and `work_show`.
 
 ```sh
 # work_publish: the item is named by the id of its message, and starts at attempt 1.
@@ -617,6 +620,12 @@ curl ... -d '{"lease_id":"<uuid>","consumer":"worker-1"}' \
   http://127.0.0.1:7070/v1/tenants/acme/work/builds/items/<itemid>/ack
 curl ... -d '{"lease_id":"<uuid>","consumer":"worker-1","reason":"out of memory"}' \
   http://127.0.0.1:7070/v1/tenants/acme/work/builds/items/<itemid>/fail
+
+# work_release, by the holder that cannot do the item now: it uses no attempt,
+# and with `seconds` nobody may claim it again until they have passed.
+curl ... -d '{"lease_id":"<uuid>","consumer":"worker-1","reason":"out of capacity","seconds":600}' \
+  http://127.0.0.1:7070/v1/tenants/acme/work/builds/items/<itemid>/release
+# 200 {"offset":9,"envelope":{"type":"mansio.work.released",...,"data":{...,"claimable_at":"..."}}}
 
 # work_list: a page of the queue's live items in publish order, without their
 # envelopes. `state` is claimable, leased or backoff; `after` is the `next` of
@@ -646,7 +655,7 @@ answers, as for a claim, and another server answers 503.
 |---|---|---|
 | `claimable` | waiting for a consumer | none |
 | `leased` | held under a lease | `holder` (`kind:name`), `consumer`, `expires_at` |
-| `backoff` | failed or expired, waiting out its backoff, or republished and not yet recorded as such | `claimable_at` |
+| `backoff` | failed or expired and waiting out its backoff, released with a wait, or republished and not yet recorded as such | `claimable_at` |
 | `finished` | acked, or sent to `dead` | none: `work_show` only |
 
 - The list holds live items only, in publish order: the order of each item's
@@ -732,6 +741,19 @@ answers, as for a claim, and another server answers 503.
   `MANSIO_BACKOFF_CAP_SECONDS`.
 - When the next attempt would pass `MANSIO_MAX_ATTEMPTS`, the item goes to
   `dead` at once instead, and to nowhere else.
+- A holder that cannot do an item now, because it is busy or the item is not
+  one it should take, gives it back with `work_release` and a `reason`. It is
+  refused as a fail is, and nothing changes then. A release uses no attempt
+  and publishes nothing to the queue: it is recorded as a
+  `mansio.work.released` fact, and the item keeps its place in the queue. It
+  is claimable again at once by anyone with the scope, or, with `seconds`,
+  from the `claimable_at` the fact records. Until then a pull passes it by,
+  and `work_list` and `work_show` answer it as `backoff`. A wait past
+  `MANSIO_RELEASE_DELAY_MAX_SECONDS` is capped there, not refused. The
+  releases of one attempt are counted, and a retry starts the count again: a
+  release that would pass `MANSIO_RELEASE_MAX_IN_A_ROW` counts as a fail, with
+  the reason `released N times in a row: <reason>`, so an item nobody can do
+  still ends in `dead`.
 - An item id is used once. `work_publish` answers 409 for an id the queue has
   already had, open or done, so resending finished work does not run it
   again. The server keeps the id of every finished item, 16 bytes each, and
@@ -769,9 +791,10 @@ answers, as for a claim, and another server answers 503.
   with the first message left, so the rebuild sees everything that remains.
 
 The transitions are `mansio.work.claimed`, `.extended`, `.acked`, `.failed`,
-`.expired`, `.retried` and `.dead` on `facts.work`, with the item id as `subject`, and
+`.expired`, `.retried`, `.dead` and `.released` on `facts.work`, with the item id as `subject`, and
 `data` naming the queue, the message id, the attempt, and as they apply the
-lease, holder, consumer, expiry, reason and what happens next. The lease is a
+lease, holder, consumer, expiry, reason, what happens next and when a released
+item is claimable again. The lease is a
 fingerprint (32 hex digits of a digest of the lease id) and never the id, which
 is the holder's proof: whoever can read `facts.work` can tell which lease a fact
 is about and cannot act under it. Transitions
@@ -1070,7 +1093,7 @@ whole stream.
 |---|---|---|
 | `publish` | publish through the server: `messages`, `work_publish`, `alerts_publish` | any topic except `facts.work`, `facts.alert`, `facts.principal` and `dead`, which only mansio writes |
 | `subscribe` | read messages | any topic |
-| `claim` | read messages, `work_pull` from the queue, and `work_extend`, `work_ack` and `work_fail` its own leases | `work.<queue>` |
+| `claim` | read messages, `work_pull` from the queue, and `work_extend`, `work_ack`, `work_fail` and `work_release` its own leases | `work.<queue>` |
 | `ack` | `alerts_ack` | `alerts` |
 | `approve` | do what `claim` does | `work.approvals` only |
 
@@ -1222,6 +1245,8 @@ Every limit, interval and switch is a variable. Nothing else is configured.
 | `MANSIO_MAX_ATTEMPTS` | `5` | Attempts an item gets. A failure or expiry of the last one sends it to `dead`. |
 | `MANSIO_BACKOFF_BASE_SECONDS` | `5` | The wait before an item is republished after its first failure. It doubles with each attempt. |
 | `MANSIO_BACKOFF_CAP_SECONDS` | `300` | The longest that wait gets. At least the base. |
+| `MANSIO_RELEASE_MAX_IN_A_ROW` | `10` | How many times one attempt of an item may be given back with `work_release`; the release after that counts as a fail. At least 1. |
+| `MANSIO_RELEASE_DELAY_MAX_SECONDS` | `86400` | The longest wait a `work_release` may ask for before the item is claimable again; a longer one is capped here. `0` makes every release claimable at once. At most `315360000` (ten years). |
 | `MANSIO_RECOVERY_LOG_SECONDS` | `60` | While the broker will not list its tenants at startup (for example an Iggy user that may not list streams), the server asks again after a wait that doubles from one tick up to this many seconds, and logs the failure at most once per this interval. At least 1. |
 | `MANSIO_SNAPSHOT_INTERVAL_SECONDS` | `300` | How often the state of a tenant that has changed is written to a snapshot, which the next start reads instead of replaying every topic from offset 0 (see "Snapshots" in ARCHITECTURE.md). 0 writes none. |
 | `MANSIO_SNAPSHOT_DIR` | `mansio-snapshots` | The directory of the snapshots, one file per tenant; `/data/snapshots` in the container image. Empty keeps none. A snapshot that cannot be read is ignored with a warning and the start replays from offset 0. |
