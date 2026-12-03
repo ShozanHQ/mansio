@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,10 +32,56 @@ struct Runner {
     stderr: PathBuf,
 }
 
+/// The first line of a file, trimmed; none while the file is missing or holds
+/// no line.
+fn first_line(path: &Path) -> anyhow::Result<Option<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(text
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned))
+}
+
 impl Runner {
     /// What the runner wrote on its standard error so far.
     fn stderr(&self) -> String {
         std::fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// One look for the pid at `path`: the pid once written, none while the
+    /// runner still runs, and an error once the runner has exited without one.
+    fn pid_written(&mut self, path: &Path) -> anyhow::Result<Option<String>> {
+        if let Some(pid) = first_line(path)? {
+            return Ok(Some(pid));
+        }
+        let Some(status) = self.child.try_wait()? else {
+            return Ok(None);
+        };
+        match first_line(path)? {
+            Some(pid) => Ok(Some(pid)),
+            None => Err(anyhow::anyhow!(
+                "the runner exited with {status} before its command wrote a pid: {}",
+                self.stderr()
+            )),
+        }
+    }
+
+    /// The pid the command wrote at `path`, once it has. Fails at once, with
+    /// the runner's exit status and its standard error, if the runner has
+    /// exited and the file holds no line.
+    async fn pid(&mut self, target: &Target, path: &Path) -> anyhow::Result<String> {
+        target
+            .until(&format!("a pid in {}", path.display()), SLACK, || {
+                let found = self.pid_written(path);
+                async move { found }
+            })
+            .await
     }
 
     /// Wait for the runner to exit, without holding up the server in this
@@ -359,12 +405,14 @@ async fn a_lease_that_can_grow_no_further_ends_the_command() -> anyhow::Result<(
     let target = Target::start().await?;
     let dir = Scratch::new(&target, "run-longest")?;
     target.work_publish(QUEUE, &job(1)).await?;
+    // One SLACK for the runner to start and claim, then two leases of growth.
+    let ttl = target.lease().as_secs() * 2 + SLACK.as_secs();
     let issued = target
         .issue(
             "agent",
             "runner-1",
             &json!([{"topic": format!("work.{QUEUE}"), "verbs": ["claim"]}]),
-            Some(target.lease().as_secs() * 2),
+            Some(ttl),
         )
         .await?;
     let t = target.tenant.clone();
@@ -374,14 +422,17 @@ async fn a_lease_that_can_grow_no_further_ends_the_command() -> anyhow::Result<(
         &dir,
         "runner",
         &work_run(&t, "w1", &["sh", "-c", GATED, "sh", dir.arg()?]),
-        &[],
+        // Extended at 10% of what is left, so that the end that no longer moves is seen well before the credential ends, and the fail has time to land.
+        &[("MANSIO_RUN_EXTEND_AT_PERCENT", "10")],
     )?;
     let credential_ends: Timestamp =
         serde_json::from_value(issued.principal["expires_at"].clone())?;
     let credential_ends = millis(&credential_ends)?;
-    let pid = pid_of(&target, &dir.join("pid")).await?;
+    let pid = runner.pid(&target, &dir.join("pid")).await?;
 
-    let status = runner.ended(&target, target.lease() * 2 + SLACK).await?;
+    let status = runner
+        .ended(&target, Duration::from_secs(ttl) + SLACK)
+        .await?;
     let ended_at = now_millis()?;
     assert_eq!(status.code(), Some(4), "exit {status}: {}", runner.stderr());
     assert!(
