@@ -1,7 +1,7 @@
 //! The command line, built from the operations: `mansio work pull`,
 //! `mansio webhooks list` and the rest, each flag a parameter.
 
-use clap::{Arg, ArgMatches, Command, value_parser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use secrecy::SecretString;
 use serde_json::{Map, Value};
 
@@ -62,6 +62,7 @@ fn leaf(op: Op, name: &'static str) -> Command {
         arg = match param.kind {
             Kind::Text => arg.long(param.flag()),
             Kind::Int => arg.long(param.flag()).value_parser(value_parser!(u64)),
+            Kind::Bool => arg.long(param.flag()).action(ArgAction::SetTrue),
             Kind::Json => arg.long(param.flag()).value_parser(parse_json_text),
             Kind::Scopes => arg.long(param.flag()).value_parser(parse_json),
             // Every word after `--`, flags included, is the command's.
@@ -163,6 +164,7 @@ pub fn chosen(matches: &ArgMatches) -> anyhow::Result<Chosen> {
                 .get_one::<String>(param.name)
                 .map(|text| Value::String(text.clone())),
             Kind::Int => current.get_one::<u64>(param.name).map(|n| Value::from(*n)),
+            Kind::Bool => current.get_flag(param.name).then_some(Value::Bool(true)),
             Kind::Json | Kind::Scopes => current.get_one::<Value>(param.name).cloned(),
             Kind::Argv => current
                 .get_many::<String>(param.name)
@@ -247,6 +249,23 @@ mod tests {
         assert_eq!(op, Op::WorkPull);
         assert_eq!(args["wait"], json!(5));
         assert_eq!(args["consumer"], json!("w1"));
+    }
+
+    #[test]
+    fn poll_offsets_is_a_flag_that_takes_no_value() {
+        let poll = ["poll", "--tenant", "acme", "--topic", "facts.build"];
+        let mut with = poll.to_vec();
+        with.push("--offsets");
+        let Chosen::Op(op, args) = chosen(&parse(&with).unwrap()).unwrap() else {
+            panic!("not an operation");
+        };
+        assert_eq!(op, Op::Poll);
+        assert_eq!(args["offsets"], json!(true));
+        let Chosen::Op(op, args) = chosen(&parse(&poll).unwrap()).unwrap() else {
+            panic!("not an operation");
+        };
+        assert_eq!(op, Op::Poll);
+        assert!(!args.contains_key("offsets"));
     }
 
     #[test]
@@ -403,6 +422,15 @@ mod tests {
             &["poll", "--tenant", "acme"][..],
             &[
                 "poll", "--tenant", "acme", "--topic", "alerts", "--offset", "-1",
+            ][..],
+            &[
+                "poll",
+                "--tenant",
+                "acme",
+                "--topic",
+                "alerts",
+                "--offsets",
+                "true",
             ][..],
             &[
                 "publish", "--tenant", "acme", "--topic", "alerts", "--type", "t", "--source", "s",

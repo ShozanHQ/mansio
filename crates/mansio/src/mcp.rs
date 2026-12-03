@@ -37,6 +37,7 @@ fn property(param: &Param) -> Value {
     match param.kind {
         Kind::Text => json!({"type": "string", "description": param.help}),
         Kind::Int => json!({"type": "integer", "minimum": 0, "description": param.help}),
+        Kind::Bool => json!({"type": "boolean", "description": param.help}),
         Kind::Json => json!({"description": param.help}),
         Kind::Argv => json!({
             "type": "array",
@@ -443,6 +444,18 @@ mod tests {
             create["inputSchema"]["properties"]["scopes"]["type"],
             "array"
         );
+
+        let poll = listed.iter().find(|t| t["name"] == "poll").unwrap();
+        let schema = &poll["inputSchema"];
+        assert_eq!(schema["properties"]["offsets"]["type"], "boolean");
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["tenant", "topic"]);
     }
 
     #[tokio::test]

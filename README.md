@@ -365,6 +365,11 @@ mansio webhooks list --tenant acme
 mansio webhooks rotate --id WEBHOOKID
 ```
 
+- `poll --offsets` prints each message as `{"offset":N,"envelope":{...}}`,
+  the envelope as `poll` prints it without the flag. A reader that keeps its
+  place with a named consumer commits the offset of the last line it handled
+  (`consumers commit --offset N`), and starts its next poll at the `next`
+  that `consumers get` answers (see [Consumers](#consumers)).
 - `work pull --wait SECONDS` and `work run --wait SECONDS` look again every
   `MANSIO_POLL_INTERVAL_MILLIS` until an item can be claimed or the wait ends.
 - `watch --tenant T --topic X --consumer NAME` prints one envelope a line from
