@@ -37,6 +37,7 @@ fn property(param: &Param) -> Value {
     match param.kind {
         Kind::Text => json!({"type": "string", "description": param.help}),
         Kind::Int => json!({"type": "integer", "minimum": 0, "description": param.help}),
+        Kind::Bool => json!({"type": "boolean", "description": param.help}),
         Kind::Json => json!({"description": param.help}),
         Kind::Argv => json!({
             "type": "array",

@@ -83,6 +83,8 @@ pub enum Kind {
     Text,
     /// A whole number, zero or more.
     Int,
+    /// A switch: on the command line a flag that takes no value, in the arguments of a call `true` or `false`. Off if not given.
+    Bool,
     /// Any JSON value. On the command line it is written as JSON. In the
     /// arguments of a call it is a `Value::String` holding the JSON text, so
     /// that a number in it is never read into a type that rewrites it.
@@ -390,6 +392,16 @@ impl Op {
                     "Stop after this many envelopes; with a command, envelopes whose command exited 0.",
                 ),
                 optional(
+                    "wait",
+                    Kind::Int,
+                    "Stop after this many seconds, checked while waiting and before each envelope: exit 0, or 5 when --limit was given and fewer envelopes came. A command already running for an envelope finishes first.",
+                ),
+                optional(
+                    "until_caught_up",
+                    Kind::Bool,
+                    "Exit 0 the first time a read finds nothing new: handle what is waiting, then stop. On a topic nobody has published to that is at once.",
+                ),
+                optional(
                     "command",
                     Kind::Argv,
                     "A command to run for each envelope, after --: the envelope is its standard input, and the place moves only when it exits 0.",
@@ -631,6 +643,11 @@ impl<'a> Args<'a> {
             .with_context(|| format!("{name} is required"))
     }
 
+    /// A switch: on only when it is `true`.
+    fn flag(&self, name: &str) -> bool {
+        self.get(name).and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// The `watch` arguments, which the streaming command reads.
     pub fn watch(&self) -> anyhow::Result<WatchArgs> {
         let consumer = self.parse_opt::<ConsumerName>("consumer")?;
@@ -646,6 +663,8 @@ impl<'a> Args<'a> {
             consumer,
             from: from.unwrap_or(0),
             limit: self.int("limit"),
+            wait: self.int("wait"),
+            until_caught_up: self.flag("until_caught_up"),
             command: self.command(),
         })
     }
@@ -674,6 +693,8 @@ fn kind_ok(param: &Param, value: &Value) -> anyhow::Result<()> {
             Value::String(text) if text.trim().parse::<u64>().is_ok() => Ok(()),
             _ => bail!("{name} must be a whole number, zero or more"),
         },
+        Kind::Bool if value.is_boolean() => Ok(()),
+        Kind::Bool => bail!("{name} must be true or false"),
         Kind::Json => match value {
             Value::String(text) => RawValue::from_string(text.clone())
                 .map(drop)
@@ -706,6 +727,10 @@ pub struct WatchArgs {
     pub from: u64,
     /// Stop after this many envelopes.
     pub limit: Option<u64>,
+    /// Stop after this many seconds.
+    pub wait: Option<u64>,
+    /// Stop at the first read that finds nothing new.
+    pub until_caught_up: bool,
     /// The command to run for each envelope, its program first; empty for
     /// none.
     pub command: Vec<String>,
@@ -1374,6 +1399,46 @@ mod tests {
             let values = object(json!({"tenant": "acme", "topic": "facts.build", "command": bad}));
             let error = Args::check(Op::Watch, &values).unwrap_err().to_string();
             assert!(error.contains("command must be a list of words"), "{error}");
+        }
+    }
+
+    #[test]
+    fn watch_takes_a_wait_and_until_caught_up() {
+        let both = object(json!({
+            "tenant": "acme",
+            "topic": "alerts",
+            "wait": 5,
+            "until_caught_up": true,
+        }));
+        let watched = Args::check(Op::Watch, &both).unwrap().watch().unwrap();
+        assert_eq!(watched.wait, Some(5));
+        assert!(watched.until_caught_up);
+
+        let neither = object(json!({"tenant": "acme", "topic": "alerts"}));
+        let watched = Args::check(Op::Watch, &neither).unwrap().watch().unwrap();
+        assert_eq!(watched.wait, None);
+        assert!(!watched.until_caught_up);
+
+        for off in [json!(false), json!(null)] {
+            let values =
+                object(json!({"tenant": "acme", "topic": "alerts", "until_caught_up": off}));
+            let watched = Args::check(Op::Watch, &values).unwrap().watch().unwrap();
+            assert!(!watched.until_caught_up);
+        }
+
+        for (bad, why) in [
+            (
+                json!({"tenant": "acme", "topic": "alerts", "until_caught_up": "yes"}),
+                "until_caught_up must be true or false",
+            ),
+            (
+                json!({"tenant": "acme", "topic": "alerts", "wait": -1}),
+                "wait must be a whole number, zero or more",
+            ),
+        ] {
+            let values = object(bad);
+            let error = Args::check(Op::Watch, &values).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
         }
     }
 

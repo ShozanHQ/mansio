@@ -1,7 +1,7 @@
 //! The command line, built from the operations: `mansio work pull`,
 //! `mansio webhooks list` and the rest, each flag a parameter.
 
-use clap::{Arg, ArgMatches, Command, value_parser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use secrecy::SecretString;
 use serde_json::{Map, Value};
 
@@ -62,6 +62,7 @@ fn leaf(op: Op, name: &'static str) -> Command {
         arg = match param.kind {
             Kind::Text => arg.long(param.flag()),
             Kind::Int => arg.long(param.flag()).value_parser(value_parser!(u64)),
+            Kind::Bool => arg.long(param.flag()).action(ArgAction::SetTrue),
             Kind::Json => arg.long(param.flag()).value_parser(parse_json_text),
             Kind::Scopes => arg.long(param.flag()).value_parser(parse_json),
             // Every word after `--`, flags included, is the command's.
@@ -163,6 +164,7 @@ pub fn chosen(matches: &ArgMatches) -> anyhow::Result<Chosen> {
                 .get_one::<String>(param.name)
                 .map(|text| Value::String(text.clone())),
             Kind::Int => current.get_one::<u64>(param.name).map(|n| Value::from(*n)),
+            Kind::Bool => current.get_flag(param.name).then_some(Value::Bool(true)),
             Kind::Json | Kind::Scopes => current.get_one::<Value>(param.name).cloned(),
             Kind::Argv => current
                 .get_many::<String>(param.name)
@@ -345,6 +347,32 @@ mod tests {
         assert_eq!(
             Value::Object(watch_args(&["--"])),
             json!({"tenant": "acme", "topic": "facts.build"})
+        );
+    }
+
+    #[test]
+    fn watch_takes_wait_and_until_caught_up_as_flags() {
+        assert_eq!(
+            Value::Object(watch_args(&["--wait", "30", "--until-caught-up"])),
+            json!({
+                "tenant": "acme",
+                "topic": "facts.build",
+                "wait": 30,
+                "until_caught_up": true,
+            })
+        );
+        assert!(!watch_args(&["--wait", "30"]).contains_key("until_caught_up"));
+        assert!(
+            parse(&[
+                "watch",
+                "--tenant",
+                "acme",
+                "--topic",
+                "facts.build",
+                "--until-caught-up",
+                "yes",
+            ])
+            .is_err()
         );
     }
 
