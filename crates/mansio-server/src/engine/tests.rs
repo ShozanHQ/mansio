@@ -27,6 +27,8 @@ fn settings() -> WorkSettings {
         recovery_log: Duration::from_secs(30),
         snapshot_interval: Duration::from_secs(60),
         owner_ttl: Duration::ZERO,
+        release_max_in_a_row: 2,
+        release_delay_max: Duration::from_secs(30),
     }
 }
 
@@ -381,6 +383,29 @@ impl Rig {
                     lease_id: lease,
                 },
                 "it broke",
+            )
+            .await
+    }
+
+    async fn release(
+        &self,
+        who: &str,
+        item: &ItemId,
+        lease: &LeaseId,
+        seconds: Option<u64>,
+    ) -> Result<Published, ApiError> {
+        self.engine
+            .work_release(
+                &tenant(),
+                &queue(),
+                item,
+                Holder {
+                    principal: &agent(who),
+                    consumer: &taken_as(lease),
+                    lease_id: lease,
+                },
+                "busy",
+                seconds.map(Duration::from_secs),
             )
             .await
     }
@@ -3680,4 +3705,256 @@ async fn a_server_that_stops_in_order_gives_its_tenants_up_at_once() {
         .work_publish(item_envelope(EventId::generate(), "late"))
         .await;
     assert!(is_unavailable(&late), "{late:?}");
+}
+
+// ---- releasing an item -----------------------------------------------------
+
+/// When a `released` fact says the item may be claimed again.
+fn claimable_at(fact: &Envelope) -> i64 {
+    serde_json::from_value::<Timestamp>(data(fact)["claimable_at"].clone())
+        .unwrap()
+        .unix_millis()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_release_keeps_the_attempt_and_the_place_and_is_refused_as_a_fail_is() {
+    let rig = Rig::new();
+    let first = rig.publish_item("first").await;
+    let second = rig.publish_item("second").await;
+    let claim = rig.pull("one").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&first));
+
+    // Another principal, presenting the lease id, is not the holder.
+    let refused = rig.release("two", &first, &claim.lease_id, None).await;
+    assert!(
+        matches!(refused, Err(ApiError::Forbidden(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rig.transitions().await, ["claimed"]);
+
+    let released = rig
+        .release("one", &first, &claim.lease_id, None)
+        .await
+        .unwrap()
+        .envelope;
+    assert_eq!(released.event_type.as_str(), "mansio.work.released");
+    let fact = data(&released);
+    assert_eq!(fact["reason"], "busy");
+    assert_eq!(fact["attempt"], 1);
+    assert_eq!(fact["holder"], "agent:one");
+    for absent in ["next", "retry_at", "claimable_at"] {
+        assert!(fact.get(absent).is_none(), "{absent} in {fact}");
+    }
+
+    // The lease is gone: a second release is a 409, an unknown item a 404.
+    let again = rig.release("one", &first, &claim.lease_id, None).await;
+    assert!(matches!(again, Err(ApiError::Conflict(_))), "{again:?}");
+    let unknown: ItemId = "no-such-item".parse().unwrap();
+    let missing = rig.release("one", &unknown, &claim.lease_id, None).await;
+    assert!(matches!(missing, Err(ApiError::NotFound(_))), "{missing:?}");
+
+    // Claimed again at once, before the second item and at the same attempt.
+    let next = rig.pull("three").await.unwrap();
+    assert_eq!(next.item.item_id.as_ref(), Some(&first));
+    assert_eq!(next.item.id, claim.item.id);
+    assert_eq!(next.item.attempt, Some(1));
+    let after = rig.pull("three").await.unwrap();
+    assert_eq!(after.item.item_id.as_ref(), Some(&second));
+
+    // Nothing was published to the queue again.
+    assert_eq!(rig.read(&Topic::Work(queue())).await.len(), 2);
+    assert_eq!(
+        rig.transitions().await,
+        ["claimed", "released", "claimed", "claimed"]
+    );
+}
+
+#[tokio::test]
+async fn a_release_with_a_wait_is_claimable_only_after_it_and_the_wait_is_capped() {
+    let rig = Rig::new();
+    let item = rig.publish_item("job").await;
+    let claim = rig.pull("one").await.unwrap();
+    let released = rig
+        .release("one", &item, &claim.lease_id, Some(10))
+        .await
+        .unwrap()
+        .envelope;
+    assert_eq!(claimable_at(&released), secs_after_start(10));
+
+    let shown = rig
+        .engine
+        .work_show(&tenant(), &queue(), &item)
+        .await
+        .unwrap();
+    assert_eq!(shown.state, WorkState::Backoff);
+    assert_eq!(shown.attempt, Some(1));
+    assert_eq!(
+        shown.claimable_at.and_then(|at| at.unix_millis()),
+        Some(secs_after_start(10))
+    );
+
+    assert!(rig.pull("two").await.is_none());
+    rig.pass(9).await;
+    assert!(rig.pull("two").await.is_none());
+    rig.pass(1).await;
+    let claim = rig.pull("two").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&item));
+    assert_eq!(claim.item.attempt, Some(1));
+
+    // A wait past the longest is capped there, at 30 seconds.
+    let released = rig
+        .release("two", &item, &claim.lease_id, Some(1000))
+        .await
+        .unwrap()
+        .envelope;
+    assert_eq!(claimable_at(&released), secs_after_start(10 + 30));
+    assert_eq!(rig.read(&Topic::Work(queue())).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_release_past_the_cap_counts_as_a_fail() {
+    let rig = Rig::new();
+    let item = rig.publish_item("job").await;
+    for _ in 0..2 {
+        let claim = rig.pull("one").await.unwrap();
+        let released = rig
+            .release("one", &item, &claim.lease_id, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            released.envelope.event_type.as_str(),
+            "mansio.work.released"
+        );
+    }
+    let claim = rig.pull("one").await.unwrap();
+    let failed = rig
+        .release("one", &item, &claim.lease_id, None)
+        .await
+        .unwrap()
+        .envelope;
+    assert_eq!(failed.event_type.as_str(), "mansio.work.failed");
+    let fact = data(&failed);
+    assert_eq!(fact["reason"], "released 3 times in a row: busy");
+    assert_eq!(fact["next"], "retry");
+    assert_eq!(fact["attempt"], 1);
+
+    // Back after the backoff, one attempt on, and the count starts again.
+    assert!(rig.pull("two").await.is_none());
+    rig.pass(2).await;
+    for _ in 0..2 {
+        let claim = rig.pull("two").await.unwrap();
+        assert_eq!(claim.item.attempt, Some(2));
+        let released = rig
+            .release("two", &item, &claim.lease_id, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            released.envelope.event_type.as_str(),
+            "mansio.work.released"
+        );
+    }
+    assert_eq!(
+        rig.transitions().await,
+        [
+            "claimed", "released", "claimed", "released", "claimed", "failed", "retried",
+            "claimed", "released", "claimed", "released"
+        ]
+    );
+}
+
+/// The phase of the item in a picture of the state.
+fn phase_in(picture: &Value, item: &ItemId) -> Value {
+    picture["queues"][queue().as_str()]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pair| pair[0] == json!(item))
+        .map(|pair| pair[1]["phase"].clone())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_restart_keeps_releases_their_waits_and_the_lease_after_one() {
+    let store = Arc::new(MemorySnapshots::default());
+    let rig = Rig::over_with(
+        Arc::default(),
+        Arc::default(),
+        Arc::new(ManualClock::new(START)),
+        Some(store.clone()),
+    );
+    // At 0: the first item is released with no wait.
+    let first = rig.publish_item("first").await;
+    let second = rig.publish_item("second").await;
+    let third = rig.publish_item("third").await;
+    let claim = rig.pull("one").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&first));
+    rig.release("one", &first, &claim.lease_id, None)
+        .await
+        .unwrap();
+
+    // At 1: claimed again, and its lease extended to 101.
+    rig.pass(1).await;
+    let claim = rig.pull("one").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&first));
+    rig.extend("one", &first, &claim.lease_id, Some(100))
+        .await
+        .unwrap();
+
+    // At 50: the second item is released until 70.
+    rig.pass(49).await;
+    assert!(store.get().is_none());
+    let claim = rig.pull("two").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&second));
+    rig.release("two", &second, &claim.lease_id, Some(20))
+        .await
+        .unwrap();
+
+    // At 61: the snapshot, which holds the second item's wait.
+    rig.pass(11).await;
+    let snapshot = String::from_utf8(store.get().expect("a snapshot")).unwrap();
+    let waiting = format!(r#"{{"Released":{{"due":{}}}}}"#, secs_after_start(70));
+    assert!(snapshot.contains(&waiting), "{snapshot}");
+
+    // After it: the third item is released until 81.
+    let claim = rig.pull("three").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&third));
+    rig.release("three", &third, &claim.lease_id, Some(20))
+        .await
+        .unwrap();
+
+    // At 71: after the second item's wait, before the third's.
+    rig.pass(10).await;
+    let (from_start, _) = restarted(&rig, None).await;
+    let (from_snapshot, _) = restarted(&rig, Some(&store)).await;
+    let running = rig.picture().await;
+    assert_eq!(from_snapshot, from_start);
+    assert_eq!(running, from_start);
+    for picture in [&from_start, &from_snapshot, &running] {
+        assert_eq!(phase_in(picture, &second), json!("Ready"));
+        assert_eq!(
+            phase_in(picture, &third),
+            json!({"Released": {"due": secs_after_start(81)}})
+        );
+        let lease = &phase_in(picture, &first)["Leased"];
+        assert_eq!(lease["claimed_at"], secs_after_start(1));
+        assert_eq!(lease["expires_at"], secs_after_start(101));
+    }
+
+    // A server restored from the snapshot hands out what the running one
+    // would.
+    let restored = Rig::over_with(
+        rig.broker.clone(),
+        rig.sink.clone(),
+        rig.clock.clone(),
+        Some(store.clone()),
+    );
+    restored.engine.recover().await.unwrap();
+    let claim = restored.pull("four").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&second));
+    assert!(restored.pull("four").await.is_none());
+    restored.pass(10).await;
+    let claim = restored.pull("four").await.unwrap();
+    assert_eq!(claim.item.item_id.as_ref(), Some(&third));
+    assert_eq!(claim.item.attempt, Some(1));
 }

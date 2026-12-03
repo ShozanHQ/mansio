@@ -1,5 +1,5 @@
 //! The HTTP handlers for work items and alerts: `work_publish`, `work_list`,
-//! `work_show`, `work_pull`, `work_extend`, `work_ack`, `work_fail`, `alerts_publish` and `alerts_ack`.
+//! `work_show`, `work_pull`, `work_extend`, `work_ack`, `work_fail`, `work_release`, `alerts_publish` and `alerts_ack`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use mansio_core::api::{
-    AckRequest, ExtendRequest, FailRequest, Published, PullRequest, WorkItem, WorkItems, WorkState,
+    AckRequest, ExtendRequest, FailRequest, Published, PullRequest, ReleaseRequest, WorkItem,
+    WorkItems, WorkState,
 };
 use mansio_core::{Action, BrokerError, ConsumerName, ItemId, LeaseId, Segment, TenantId, Topic};
 use serde::Deserialize;
@@ -307,6 +308,39 @@ pub(crate) async fn work_fail(
             &item,
             holder(&actor, &request.consumer, &request.lease_id),
             &request.reason,
+        )
+        .await
+        .map_err(|error| error.logged(&tenant, &Topic::Work(queue.clone())))?;
+    Ok(Json(published))
+}
+
+/// `POST /v1/tenants/{tenant}/work/{queue}/items/{item}/release`.
+pub(crate) async fn work_release(
+    State(state): State<Arc<AppState>>,
+    Authenticated(actor): Authenticated,
+    path: Result<Path<(String, String, String)>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Published>, ApiError> {
+    let Path((tenant, queue, item)) = path.map_err(|e| path_error(&e))?;
+    let (tenant, queue, item): (TenantId, Segment, ItemId) = (
+        parse_part(&tenant)?,
+        parse_part(&queue)?,
+        parse_part(&item)?,
+    );
+    actor.authorize(Action::Claim, &tenant, &Topic::Work(queue.clone()))?;
+    let request: ReleaseRequest = parse_body(&read_body(&state, body)?)?;
+    if request.reason.trim().is_empty() {
+        return Err(ApiError::BadRequest("reason must not be empty".to_owned()));
+    }
+    let published = state
+        .engine
+        .work_release(
+            &tenant,
+            &queue,
+            &item,
+            holder(&actor, &request.consumer, &request.lease_id),
+            &request.reason,
+            request.seconds.map(Duration::from_secs),
         )
         .await
         .map_err(|error| error.logged(&tenant, &Topic::Work(queue.clone())))?;

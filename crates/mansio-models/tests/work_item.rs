@@ -4,8 +4,8 @@
 //! the reader's words.
 
 use mansio_models::work_item::{
-    Consumer, DEAD, ENDS, ONCE, ONE_LEASE, Phase, REACHES_DEAD, REFUSED, RETRY_ACKED, Step,
-    WorkItem, live, replay,
+    Consumer, DEAD, ENDS, ONCE, ONE_LEASE, Phase, REACHES_DEAD, REFUSED, RELEASE_KEEPS_ATTEMPT,
+    RELEASES_CAPPED, RETRY_ACKED, Step, WorkItem, live, replay,
 };
 use mansio_models::{Kind, Outcome, Readable, check};
 use stateright::Model;
@@ -204,7 +204,7 @@ mod helpers {
     }
 }
 
-const ALL: [&str; 7] = [
+const ALL: [&str; 9] = [
     ONE_LEASE,
     REFUSED,
     ONCE,
@@ -212,6 +212,8 @@ const ALL: [&str; 7] = [
     ENDS,
     RETRY_ACKED,
     REACHES_DEAD,
+    RELEASE_KEEPS_ATTEMPT,
+    RELEASES_CAPPED,
 ];
 
 #[test]
@@ -233,7 +235,16 @@ fn every_rule_holds_for_the_engine_as_it_is() {
 #[test]
 fn with_one_attempt_nothing_is_retried_and_every_other_rule_holds() {
     let report = check(WorkItem::new(max(1))).unwrap();
-    for rule in [ONE_LEASE, REFUSED, ONCE, DEAD, ENDS, REACHES_DEAD] {
+    for rule in [
+        ONE_LEASE,
+        REFUSED,
+        ONCE,
+        DEAD,
+        ENDS,
+        REACHES_DEAD,
+        RELEASE_KEEPS_ATTEMPT,
+        RELEASES_CAPPED,
+    ] {
         assert_holds(&report, rule);
     }
     let r = report.rule(RETRY_ACKED).unwrap();
@@ -291,7 +302,16 @@ fn an_ack_accepted_on_an_expired_lease_is_found_in_four_steps() {
          4. its holder acks it (work_ack) -> Acked, done"
     );
     // The seeded bug breaks that rule and no other.
-    for rule in [ONE_LEASE, ONCE, DEAD, ENDS, RETRY_ACKED, REACHES_DEAD] {
+    for rule in [
+        ONE_LEASE,
+        ONCE,
+        DEAD,
+        ENDS,
+        RETRY_ACKED,
+        REACHES_DEAD,
+        RELEASE_KEEPS_ATTEMPT,
+        RELEASES_CAPPED,
+    ] {
         assert_holds(&report, rule);
     }
 }
@@ -316,6 +336,7 @@ fn a_call_on_a_lease_that_is_not_live_changes_nothing() {
                 Step::AckLost(c),
                 Step::Extend(c),
                 Step::Fail(c),
+                Step::Release(c),
             ] {
                 assert!(
                     model.next_state(&s, step).is_none(),
@@ -407,6 +428,7 @@ fn every_step_names_what_takes_it() {
         "(work_extend)",
         "(work_ack)",
         "(work_fail)",
+        "(work_release)",
         "(tick, expire)",
         "(tick, advance)",
         "(recover, replay)",
