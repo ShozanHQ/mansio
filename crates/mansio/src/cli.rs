@@ -252,6 +252,23 @@ mod tests {
     }
 
     #[test]
+    fn poll_offsets_is_a_flag_that_takes_no_value() {
+        let poll = ["poll", "--tenant", "acme", "--topic", "facts.build"];
+        let mut with = poll.to_vec();
+        with.push("--offsets");
+        let Chosen::Op(op, args) = chosen(&parse(&with).unwrap()).unwrap() else {
+            panic!("not an operation");
+        };
+        assert_eq!(op, Op::Poll);
+        assert_eq!(args["offsets"], json!(true));
+        let Chosen::Op(op, args) = chosen(&parse(&poll).unwrap()).unwrap() else {
+            panic!("not an operation");
+        };
+        assert_eq!(op, Op::Poll);
+        assert!(!args.contains_key("offsets"));
+    }
+
+    #[test]
     fn the_connection_flags_work_before_and_after_the_command() {
         for args in [
             &[
@@ -431,6 +448,15 @@ mod tests {
             &["poll", "--tenant", "acme"][..],
             &[
                 "poll", "--tenant", "acme", "--topic", "alerts", "--offset", "-1",
+            ][..],
+            &[
+                "poll",
+                "--tenant",
+                "acme",
+                "--topic",
+                "alerts",
+                "--offsets",
+                "true",
             ][..],
             &[
                 "publish", "--tenant", "acme", "--topic", "alerts", "--type", "t", "--source", "s",

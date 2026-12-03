@@ -372,6 +372,11 @@ impl Op {
                     Kind::Int,
                     "How many to read at most. The server decides if not given.",
                 ),
+                optional(
+                    "offsets",
+                    Kind::Bool,
+                    "Print each message as {\"offset\": N, \"envelope\": {...}}, the envelope as printed without it, so that the offset of the last message handled can be given to consumers_commit.",
+                ),
             ],
             Op::Watch => vec![
                 TENANT,
@@ -788,8 +793,8 @@ fn items(answer: &RawValue, name: &str) -> anyhow::Result<Vec<Json>> {
         .map_err(|_| anyhow::anyhow!("the server's {name} is not a list"))
 }
 
-/// Read a topic from `offset`, with each message's offset. `watch` needs them
-/// and `poll` leaves them out.
+/// Read a topic from `offset`, with each message's offset. `watch` needs them,
+/// and `poll` prints them with `offsets`.
 ///
 /// # Errors
 ///
@@ -831,6 +836,14 @@ pub async fn read_messages(
             Ok((at, member(&message, "envelope")?))
         })
         .collect()
+}
+
+/// A message as `poll` prints it with `offsets`: its offset, then its envelope
+/// as the server sent it.
+#[derive(serde::Serialize)]
+struct Located<'a> {
+    offset: u64,
+    envelope: &'a RawValue,
 }
 
 /// Where a named consumer stands: the answer of `consumers_get`.
@@ -947,7 +960,18 @@ pub async fn run(
                 args.int("count"),
             )
             .await?;
-            Ok(read.into_iter().map(|(_, envelope)| envelope).collect())
+            if !args.flag("offsets") {
+                return Ok(read.into_iter().map(|(_, envelope)| envelope).collect());
+            }
+            read.into_iter()
+                .map(|(offset, envelope)| {
+                    serde_json::value::to_raw_value(&Located {
+                        offset,
+                        envelope: &envelope,
+                    })
+                    .context("writing a message with its offset")
+                })
+                .collect()
         }
         Op::WorkPublish => {
             let tenant: TenantId = args.parse("tenant")?;
@@ -1483,6 +1507,11 @@ mod tests {
                 json!({"kind": "agent", "name": "a", "tenant": "acme", "scopes": "all"}),
                 "scopes must be a list",
             ),
+            (
+                Op::Poll,
+                json!({"tenant": "acme", "topic": "facts.build", "offsets": "yes"}),
+                "offsets must be true or false",
+            ),
         ] {
             let error = Args::check(op, &object(bad)).unwrap_err().to_string();
             assert!(error.contains(why), "{op:?}: {error}");
@@ -1501,6 +1530,21 @@ mod tests {
         }));
         let checked = Args::check(Op::WorkPull, &args).unwrap();
         assert_eq!(checked.int("wait"), Some(5));
+    }
+
+    #[test]
+    fn poll_offsets_is_on_only_when_true() {
+        let on = object(json!({"tenant": "acme", "topic": "facts.build", "offsets": true}));
+        assert!(Args::check(Op::Poll, &on).unwrap().flag("offsets"));
+        for off in [
+            json!({"tenant": "acme", "topic": "facts.build", "offsets": false}),
+            json!({"tenant": "acme", "topic": "facts.build", "offsets": null}),
+            json!({"tenant": "acme", "topic": "facts.build"}),
+        ] {
+            let values = object(off.clone());
+            let checked = Args::check(Op::Poll, &values).unwrap();
+            assert!(!checked.flag("offsets"), "{off}");
+        }
     }
 
     #[test]

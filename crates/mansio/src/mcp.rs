@@ -444,6 +444,18 @@ mod tests {
             create["inputSchema"]["properties"]["scopes"]["type"],
             "array"
         );
+
+        let poll = listed.iter().find(|t| t["name"] == "poll").unwrap();
+        let schema = &poll["inputSchema"];
+        assert_eq!(schema["properties"]["offsets"]["type"], "boolean");
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["tenant", "topic"]);
     }
 
     #[tokio::test]
