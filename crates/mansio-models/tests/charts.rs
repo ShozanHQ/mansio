@@ -102,7 +102,7 @@ fn every_rule_has_a_line_with_its_outcome() {
                 l.starts_with("- ") && (l.contains("**holds**") || l.contains("**broken**"))
             })
             .count();
-        assert_eq!(rules, 7, "{name}");
+        assert_eq!(rules, 9, "{name}");
     }
 }
 

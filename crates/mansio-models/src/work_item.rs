@@ -12,11 +12,13 @@
 //! each was last given. The rules read what is true; the steps go through
 //! what the engine has in memory, as the server does.
 //!
-//! Every step is taken by a function of `crates/mansio-server/src/engine.rs`,
-//! named in its label, or by the clock. A call the engine refuses (403, 404,
-//! 409) changes nothing and is no step. The loops are bounded: attempts by
-//! the cap, restarts, lost answers and extensions by one each, and the clock
-//! by the leases that were given.
+//! Every step is taken by a function of `crates/mansio-server/src/engine.rs`
+//! (`work_publish`, `work_pull`, `work_extend`, `work_ack`, `work_fail`,
+//! `work_release`, and the tick's `expire` and `advance`), named in its
+//! label, or by the clock. A call the engine refuses (403, 404, 409) changes
+//! nothing and is no step. The loops are bounded: attempts by the cap,
+//! releases by the release cap, restarts, lost answers and extensions by one
+//! each, and the clock by the leases that were given.
 
 use std::num::NonZeroU8;
 
@@ -75,6 +77,8 @@ pub enum Fact {
     Retried,
     Acked,
     Dead,
+    /// Given back by its holder without using an attempt.
+    Released,
 }
 
 /// Where the engine has the item in memory (`state.rs`, `Phase`).
@@ -107,6 +111,8 @@ pub struct Item {
     pub dead: u8,
     /// `acked` facts, of every attempt.
     pub acks: u8,
+    /// `released` facts recorded for the newest attempt.
+    pub releases: u8,
     /// Whether the engine decided the item had used its last attempt.
     pub spent: bool,
     /// The leases a `claimed` fact gave and no `acked`, `failed` or `expired`
@@ -147,6 +153,7 @@ pub enum Step {
     /// The ack is recorded and its answer is lost.
     AckLost(Consumer),
     Fail(Consumer),
+    Release(Consumer),
     LeaseRunsOut(LeaseId),
     Expire,
     Retry,
@@ -160,11 +167,18 @@ pub const DEAD: &str = "an item past the attempt cap is in dead and nowhere else
 pub const ENDS: &str = "every item ends acked or dead";
 pub const RETRY_ACKED: &str = "an item is acked after a retry";
 pub const REACHES_DEAD: &str = "an item reaches dead";
+pub const RELEASE_KEEPS_ATTEMPT: &str =
+    "an item given back by its holder is acked on its first attempt";
+pub const RELEASES_CAPPED: &str = "an item is given back at most the cap in a row on one attempt";
 
 /// The bounds that keep the check finite.
 const RESTARTS: u8 = 1;
 const LOST: u8 = 1;
 const EXTENSIONS: u8 = 1;
+
+/// The release cap the model checks with (`MANSIO_RELEASE_MAX_IN_A_ROW`):
+/// one release more on the same attempt counts as a fail.
+const RELEASES_IN_A_ROW: u8 = 1;
 
 /// One work item under an attempt cap (`MANSIO_MAX_ATTEMPTS`).
 #[derive(Clone, Debug)]
@@ -264,7 +278,7 @@ pub fn replay(s: &Item) -> Phase {
         return Phase::Absent;
     }
     match s.last {
-        None | Some(Fact::Retried) => Phase::Ready,
+        None | Some(Fact::Retried | Fact::Released) => Phase::Ready,
         Some(Fact::Claimed { lease, by } | Fact::Extended { lease, by }) => Phase::Leased {
             lease,
             by,
@@ -289,6 +303,7 @@ impl Item {
             last: None,
             dead: 0,
             acks: 0,
+            releases: 0,
             spent: false,
             open: Vec::new(),
             ended: Vec::new(),
@@ -349,6 +364,7 @@ impl Model for WorkItem {
                 out.push(Step::AckLost(c));
             }
             out.push(Step::Fail(c));
+            out.push(Step::Release(c));
         }
         for (lease, _) in &s.open {
             if !s.ended.contains(lease) {
@@ -452,6 +468,22 @@ impl Model for WorkItem {
                 n.held[c.index()] = None;
                 self.give_up(&mut n, lease, true);
             }
+            // work_release, by the holder with a live lease: claimable again
+            // at the same attempt, or past the cap a fail. A wait before the
+            // next claim is time, which the model does not count, as it does
+            // not count a lease's length.
+            Step::Release(c) => {
+                let lease = self.held_lease(s, c, false)?;
+                n.held[c.index()] = None;
+                if s.releases < RELEASES_IN_A_ROW {
+                    n.open.retain(|(l, _)| *l != lease);
+                    n.last = Some(Fact::Released);
+                    n.releases += 1;
+                    n.memory = Some(Phase::Ready);
+                } else {
+                    self.give_up(&mut n, lease, true);
+                }
+            }
             // The clock passes the end of a lease.
             Step::LeaseRunsOut(lease) => {
                 if !s.open.iter().any(|(l, _)| *l == lease) || s.ended.contains(&lease) {
@@ -477,6 +509,7 @@ impl Model for WorkItem {
                     return None;
                 }
                 n.attempt += 1;
+                n.releases = 0;
                 n.last = Some(Fact::Retried);
                 n.memory = Some(Phase::Ready);
             }
@@ -508,6 +541,12 @@ impl Model for WorkItem {
             Property::eventually(ENDS, |_, s: &Item| s.acks == 1 || s.dead == 1),
             Property::sometimes(RETRY_ACKED, |_, s: &Item| s.acks == 1 && s.attempt >= 2),
             Property::sometimes(REACHES_DEAD, |_, s: &Item| s.dead == 1),
+            Property::sometimes(RELEASE_KEEPS_ATTEMPT, |_, s: &Item| {
+                s.acks == 1 && s.attempt == 1 && s.releases > 0
+            }),
+            Property::always(RELEASES_CAPPED, |_, s: &Item| {
+                s.releases <= RELEASES_IN_A_ROW
+            }),
         ]
     }
 }
@@ -536,7 +575,7 @@ impl Readable for WorkItem {
             .to_string();
         }
         match s.last {
-            None | Some(Fact::Retried) => "Waiting to be claimed",
+            None | Some(Fact::Retried | Fact::Released) => "Waiting to be claimed",
             Some(Fact::Claimed { lease, .. } | Fact::Extended { lease, .. })
                 if s.ended.contains(&lease) =>
             {
@@ -591,6 +630,17 @@ impl Readable for WorkItem {
                 format!("its holder fails it and it goes to dead [{attempts}] (work_fail)")
             }
             Step::Fail(_) => format!("its holder fails it [{attempts}] (work_fail)"),
+            Step::Release(_) if s.releases < RELEASES_IN_A_ROW => {
+                "its holder gives it back without using an attempt (work_release)".to_string()
+            }
+            Step::Release(_) if self.last_attempt(s) => format!(
+                "its holder gives it back once too often, which counts as a fail and it goes \
+                 to dead [{attempts}] (work_release)"
+            ),
+            Step::Release(_) => format!(
+                "its holder gives it back once too often, which counts as a fail [{attempts}] \
+                 (work_release)"
+            ),
             Step::LeaseRunsOut(_) => "the lease runs out (the clock)".to_string(),
             Step::Expire if self.last_attempt(s) => format!(
                 "the timer expires the lease and it goes to dead [{attempts}] (tick, expire)"
@@ -613,6 +663,7 @@ impl Readable for WorkItem {
             ONCE | ENDS => Some("README, The guarantee"),
             DEAD | REACHES_DEAD => Some("ARCHITECTURE.md, Work items, Fail"),
             RETRY_ACKED => Some("ARCHITECTURE.md, Work items, Fail, and State"),
+            RELEASE_KEEPS_ATTEMPT | RELEASES_CAPPED => Some("ARCHITECTURE.md, Work items, Release"),
             _ => None,
         }
     }

@@ -369,6 +369,10 @@ impl Server {
                 post(work_api::work_fail),
             )
             .route(
+                "/v1/tenants/{tenant}/work/{queue}/items/{item}/release",
+                post(work_api::work_release),
+            )
+            .route(
                 "/v1/tenants/{tenant}/alerts",
                 post(work_api::alerts_publish),
             )
@@ -564,6 +568,8 @@ async fn settings(
         recovery_log_seconds: seconds(work.recovery_log),
         snapshot_interval_seconds: seconds(work.snapshot_interval),
         owner_ttl_seconds: seconds(work.owner_ttl),
+        release_max_in_a_row: work.release_max_in_a_row,
+        release_delay_max_seconds: seconds(work.release_delay_max),
         max_body_bytes: u64::try_from(limits.max_body_bytes).unwrap_or(u64::MAX),
         poll_default_count: limits.poll_default_count,
         poll_max_count: limits.poll_max_count,
@@ -1095,6 +1101,7 @@ mod tests {
             (Method::POST, "/v1/tenants/acme/work/builds/items/i/extend"),
             (Method::POST, "/v1/tenants/acme/work/builds/items/i/ack"),
             (Method::POST, "/v1/tenants/acme/work/builds/items/i/fail"),
+            (Method::POST, "/v1/tenants/acme/work/builds/items/i/release"),
             (Method::POST, "/v1/tenants/acme/alerts"),
             (
                 Method::POST,
@@ -1261,6 +1268,28 @@ mod tests {
                 format!("{item}/i/fail"),
                 format!(r#"{{"lease_id":"{lease}","consumer":"w","reason":" "}}"#),
             ),
+            // A release carries a reason too, and may carry a number of
+            // seconds.
+            (
+                Method::POST,
+                format!("{item}/i/release"),
+                format!(r#"{{"lease_id":"{lease}","consumer":"w"}}"#),
+            ),
+            (
+                Method::POST,
+                format!("{item}/i/release"),
+                format!(r#"{{"lease_id":"{lease}","consumer":"w","reason":" "}}"#),
+            ),
+            (
+                Method::POST,
+                format!("{item}/i/release"),
+                format!(r#"{{"lease_id":"{lease}","consumer":"w","reason":"x","seconds":"soon"}}"#),
+            ),
+            (
+                Method::POST,
+                format!("{item}/i/release"),
+                format!(r#"{{"lease_id":"{lease}","consumer":"w","reason":"x","until":"noon"}}"#),
+            ),
             (
                 Method::POST,
                 "/v1/tenants/acme/alerts/nope/ack".to_owned(),
@@ -1319,6 +1348,8 @@ mod tests {
         assert_eq!(settings.idempotency_window_seconds, 86_400);
         assert_eq!(settings.idempotency_max_keys, 10_000);
         assert_eq!(settings.recovery_log_seconds, 60);
+        assert_eq!(settings.release_max_in_a_row, 10);
+        assert_eq!(settings.release_delay_max_seconds, 86_400);
         assert_eq!(settings.max_body_bytes, 2048);
         assert_eq!(settings.poll_default_count, 3);
         assert_eq!(settings.poll_max_count, 5);
@@ -1896,6 +1927,11 @@ mod tests {
                 (
                     Method::POST,
                     format!("{base}/work/builds/items/i/fail"),
+                    format!(r#"{{"lease_id":"{lease}","consumer":"w","reason":"x"}}"#),
+                ),
+                (
+                    Method::POST,
+                    format!("{base}/work/builds/items/i/release"),
                     format!(r#"{{"lease_id":"{lease}","consumer":"w","reason":"x"}}"#),
                 ),
                 (Method::POST, format!("{base}/alerts"), MINIMAL.to_owned()),

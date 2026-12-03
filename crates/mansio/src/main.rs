@@ -202,6 +202,7 @@ mod parity {
             "work_extend",
             "work_ack",
             "work_fail",
+            "work_release",
             "alerts_publish",
             "alerts_ack",
             "principals_create",

@@ -59,15 +59,15 @@ pub struct PullRequest {
 }
 
 /// The answer to a `work_pull` that found an item: the item and the lease on
-/// it. The lease holds until `expires_at`; `work_extend`, `work_ack` and
-/// `work_fail` need its id.
+/// it. The lease holds until `expires_at`; `work_extend`, `work_ack`,
+/// `work_fail` and `work_release` need its id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Claimed {
     /// The id to present to acknowledge or fail the item. It is the holder's
     /// proof; the facts record a fingerprint of it, never the id.
     pub lease_id: LeaseId,
-    /// The consumer name the lease was taken under, which `work_ack` and
-    /// `work_fail` name too.
+    /// The consumer name the lease was taken under, which `work_ack`,
+    /// `work_fail` and `work_release` name too.
     pub consumer: ConsumerName,
     /// When the lease ends, as RFC 3339.
     pub expires_at: Timestamp,
@@ -83,8 +83,8 @@ pub enum WorkState {
     Claimable,
     /// Claimed, until its lease ends.
     Leased,
-    /// Failed or expired, waiting out its backoff before it is claimable
-    /// again.
+    /// Failed or expired and waiting out its backoff, or released with a
+    /// wait, before it is claimable again.
     Backoff,
     /// Acknowledged or sent to `dead`. Only `work_show` answers it.
     Finished,
@@ -125,7 +125,8 @@ pub struct WorkItem {
     /// timer expires the lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
-    /// When the item becomes claimable. `backoff` only.
+    /// When the item becomes claimable: after a backoff, or after a release
+    /// with a wait. `backoff` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimable_at: Option<Timestamp>,
     /// The current version's envelope as published. `work_show` of a live
@@ -180,6 +181,22 @@ pub struct FailRequest {
     pub consumer: ConsumerName,
     /// Why it failed. Recorded on the `failed` fact.
     pub reason: String,
+}
+
+/// The body of `work_release`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRequest {
+    /// The lease the item was claimed under.
+    pub lease_id: LeaseId,
+    /// The consumer it was claimed as.
+    pub consumer: ConsumerName,
+    /// Why it is given back. Recorded on the `released` fact.
+    pub reason: String,
+    /// Not claimable again for this many seconds, at most
+    /// `MANSIO_RELEASE_DELAY_MAX_SECONDS`. Left out or 0, claimable at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u64>,
 }
 
 /// The body of `principals_create`: who the credential is for and what it may
@@ -334,6 +351,12 @@ pub struct EffectiveSettings {
     /// that has stopped renewing it before another server takes it over.
     /// 0 means servers do not share a broker.
     pub owner_ttl_seconds: u64,
+    /// `MANSIO_RELEASE_MAX_IN_A_ROW`: how many times one attempt of an item
+    /// may be released before a release counts as a fail.
+    pub release_max_in_a_row: u32,
+    /// `MANSIO_RELEASE_DELAY_MAX_SECONDS`: the longest wait a release may
+    /// ask for.
+    pub release_delay_max_seconds: u64,
     /// `MANSIO_MAX_BODY_BYTES`.
     pub max_body_bytes: u64,
     /// `MANSIO_POLL_DEFAULT_COUNT`.

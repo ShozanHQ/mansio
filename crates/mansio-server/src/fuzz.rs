@@ -14,7 +14,7 @@ use std::str::FromStr;
 
 use mansio_core::api::{
     AckRequest, CommitRequest, CreatePrincipal, CreateWebhook, ExtendRequest, FailRequest,
-    PullRequest,
+    PullRequest, ReleaseRequest,
 };
 use mansio_core::{AlertFact, Data, Envelope, Principal, TenantId, Timestamp, Topic, WorkFact};
 use serde::de::DeserializeOwned;
@@ -37,6 +37,7 @@ pub const TARGETS: &[Target] = &[
     ("body_extend", extend_body),
     ("body_ack", ack_body),
     ("body_fail", fail_body),
+    ("body_release", release_body),
     ("record_principal", principal_record),
     ("record_cursor", cursor_record),
     ("record_webhook", webhook_record),
@@ -125,6 +126,12 @@ pub fn ack_body(bytes: &[u8]) -> bool {
 #[must_use]
 pub fn fail_body(bytes: &[u8]) -> bool {
     body::<FailRequest>(bytes)
+}
+
+/// A body to `.../items/{item}/release`.
+#[must_use]
+pub fn release_body(bytes: &[u8]) -> bool {
+    body::<ReleaseRequest>(bytes)
 }
 
 /// A record of the principals log.
