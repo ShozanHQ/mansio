@@ -52,7 +52,8 @@ empty default `mansio mcp` sees no token, refuses to start, and says so. Run
 
 The tools are the commands of `mansio`, with the same names and parameters:
 `publish`, `poll`, `work_publish`, `work_pull`, `work_extend`, `work_ack`,
-`work_fail`, `work_release`, `alerts_publish`, `alerts_ack`, `consumers_get`, `consumers_commit`,
+`work_fail`, `work_release`, `work_list`, `work_show`, `alerts_publish`,
+`alerts_ack`, `consumers_get`, `consumers_commit`,
 `principals_create`, `principals_list`, `principals_revoke`, `webhooks_create`,
 `webhooks_list`, `webhooks_delete` and `webhooks_rotate`. The last seven need the admin token and
 are refused to a credential like the one above.

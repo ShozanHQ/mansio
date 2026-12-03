@@ -435,6 +435,14 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(!id.contains("409") && id.contains("idempotency_key"));
+        let alerts = listed
+            .iter()
+            .find(|t| t["name"] == "alerts_publish")
+            .unwrap();
+        let alert_id = alerts["inputSchema"]["properties"]["id"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(alert_id.contains("409") && !alert_id.contains("safely retried"));
 
         let create = listed
             .iter()
@@ -545,5 +553,22 @@ mod tests {
         assert!(answer_line(&client, quiet).await.is_none());
         let empty = answer_line(&client, b"[]").await.unwrap();
         assert!(empty.contains("-32600"), "{empty}");
+    }
+
+    #[test]
+    fn the_mcp_guides_name_every_tool() {
+        for guide in ["mcp-claude-code.md", "mcp-codex.md"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs")
+                .join(guide);
+            let text = std::fs::read_to_string(path).unwrap();
+            for tool in tools() {
+                let name = tool["name"].as_str().unwrap();
+                assert!(
+                    text.contains(&format!("`{name}`")),
+                    "{guide} does not name the tool {name}"
+                );
+            }
+        }
     }
 }
