@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs a demo: every fenced `bash` block of a markdown file under docs/demos/,
-# in order, in one shell, against a fresh mansio-server on the memory broker.
-# Fails, naming the block and the first command that exits non-zero.
+# Runs a page of steps: every fenced `bash` block of a markdown file (a
+# walkthrough under docs/demos/, a how-to under docs/how-to/), in order, in
+# one shell, against a fresh mansio-server on the memory broker. Fails,
+# naming the block and the first command that exits non-zero.
 #
 #   demo-check.sh docs/demos/2026-11-06.md
 #
@@ -24,6 +25,11 @@
 # MANSIO_SERVER_BIN and MANSIO_BIN say where the two binaries are; if they are
 # not there, cargo builds them first. MANSIO_DEMO_PORT picks the port; by
 # default a free one is found.
+#
+# MANSIO_DEMO_TIMEOUT_SECONDS (default 120) bounds the run of the blocks:
+# past it the runner and every process it started are killed, and the
+# script exits 124 naming the file and the bound. On every exit a process a
+# block left running is killed and the server is stopped.
 set -euo pipefail
 
 if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -31,6 +37,15 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
   exit 2
 fi
 demo=$1
+bound=${MANSIO_DEMO_TIMEOUT_SECONDS:-120}
+case "$bound" in
+  '' | *[!0-9]*) bound_ok= ;;
+  *) bound_ok=1 ;;
+esac
+if [ -z "$bound_ok" ] || [ "$bound" -le 0 ]; then
+  echo "demo-check: MANSIO_DEMO_TIMEOUT_SECONDS must be a whole number of seconds above 0, not '$bound'" >&2
+  exit 2
+fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 
@@ -63,7 +78,17 @@ fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/mansio-demo.XXXXXX")
 server_pid=
+runner_pid=
+watchdog_pid=
+# The runner and the watchdog lead process groups of their own (see the end),
+# so a Ctrl-C or a SIGTERM to this script does not reach them: kill them here.
 cleanup() {
+  if [ -n "$runner_pid" ]; then
+    kill -KILL -- "-$runner_pid" 2>/dev/null || true
+  fi
+  if [ -n "$watchdog_pid" ]; then
+    kill -- "-$watchdog_pid" 2>/dev/null || true
+  fi
   if [ -n "$server_pid" ]; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
@@ -139,10 +164,36 @@ runner="$work/run.sh"
   cat "$work/blocks.sh"
 } >"$runner"
 
-if bash "$runner"; then
+# The run is bounded. The runner and the watchdog each start as a job of
+# their own (set -m), so each leads a process group that can be killed whole:
+# past the bound the watchdog kills the runner and every process a block
+# started.
+set -m
+bash "$runner" </dev/null &
+runner_pid=$!
+(
+  sleep "$bound"
+  : >"$work/timed-out"
+  kill -KILL -- "-$runner_pid" 2>/dev/null || true
+) </dev/null >/dev/null 2>&1 &
+watchdog_pid=$!
+set +m
+
+status=0
+# 2>/dev/null hides the shell's own "Killed" notice, not the runner's output.
+wait "$runner_pid" 2>/dev/null || status=$?
+kill -- "-$watchdog_pid" 2>/dev/null || true
+wait "$watchdog_pid" 2>/dev/null || true
+
+if [ -f "$work/timed-out" ]; then
+  echo "demo-check: $demo did not finish within $bound s (MANSIO_DEMO_TIMEOUT_SECONDS); ended it" >&2
+  echo "demo-check: server log, last lines:" >&2
+  tail -n 20 "$work/server.log" >&2
+  exit 124
+fi
+if [ "$status" -eq 0 ]; then
   echo "demo-check: $demo passed"
 else
-  status=$?
   echo "demo-check: server log, last lines:" >&2
   tail -n 20 "$work/server.log" >&2
   exit "$status"
