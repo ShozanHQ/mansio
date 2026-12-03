@@ -376,8 +376,17 @@ mansio webhooks rotate --id WEBHOOKID
   SIGTERM it finishes the line it is on, commits it and exits 0; a second
   signal while it does ends it at once, without the commit, with status 130.
   `--from OFFSET` starts at an offset and keeps no place (the default is 0),
-  and `--limit N` stops after N envelopes. A topic nobody has published to is
-  a 404.
+  and `--limit N` stops after N envelopes. A topic nobody has published to yet
+  is read as empty, so the watch waits for its first message (a `poll` of it is
+  still a 404); any other refusal, such as a 403 for a topic the credential may
+  not read, ends the watch with status 1. `--wait SECONDS` ends the watch once
+  that many seconds have passed: with exit 0, or with status 5 if `--limit N`
+  was given and fewer than N envelopes were handled. It is checked while the
+  watch waits and before each envelope, so a command already running for an
+  envelope is let finish, and run again if it fails, as below.
+  `--until-caught-up` ends the watch with exit 0 the first time a read finds
+  nothing new: it handles what is waiting and stops, at once on a topic nobody
+  has published to. With both, whichever comes first ends it.
 - `watch ... -- CMD [ARGS...]` runs a command for each envelope, in order:
 
   ```sh
@@ -401,6 +410,16 @@ mansio webhooks rotate --id WEBHOOKID
   second signal kills it and exits 130. A work item that is retried is
   published again to its queue as a new envelope, so a watcher of
   `work.<queue>` runs its command once for each attempt.
+
+  `watch` exits:
+
+  | Status | Meaning |
+  |---|---|
+  | `0` | A signal stopped it, `--limit` was reached, `--wait` ran out with no `--limit`, `--until-caught-up` found nothing new, or whoever read its output went away. |
+  | `1` | An error: the server refused (a 403, for one) or could not be reached, or a command could not be started. |
+  | `3` | The command failed `MANSIO_WATCH_ATTEMPTS` times for one envelope. |
+  | `5` | `--wait` ran out before `--limit` envelopes were handled. |
+  | `130` | A second signal ended it. |
 - `work run --tenant T --queue Q --consumer C [--wait SECONDS] -- CMD [ARGS...]`
   claims one item as `work pull` does and runs a command for it. With no item
   it runs nothing and exits 0.
