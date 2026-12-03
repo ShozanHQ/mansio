@@ -635,10 +635,11 @@ curl -H "Authorization: Bearer $MANSIO_TOKEN" \
 ```
 
 `work_list` and `work_show` read the state claims are decided from, and change
-nothing. They need what `poll` of `work.<queue>` needs: a `subscribe` grant on
-it, or the admin token. A credential that may not read it, or one of another
-tenant, gets a 403. With servers sharing a broker only the tenant's owner
-answers, as for a claim, and another server answers 503.
+nothing. They need what `poll` of `work.<queue>` needs: a `subscribe` or
+`claim` grant on it (or `approve` on `work.approvals`), or the admin token. A
+credential that may not read it, or one of another tenant, gets a 403. With
+servers sharing a broker only the tenant's owner answers, as for a claim, and
+another server answers 503.
 
 | `state` | The item is | Set only in this state |
 |---|---|---|
@@ -1080,7 +1081,7 @@ whole stream.
 
 | Verb | Lets the principal | On |
 |---|---|---|
-| `publish` | publish through the server: `messages`, `work_publish`, `alerts_publish` | any topic except `facts.work`, `facts.alert`, `facts.principal` and `dead`, which only mansio writes |
+| `publish` | publish through the server: `messages`, `work_publish`, `alerts_publish` | any topic except `facts.work`, `facts.alert`, `facts.principal`, `facts.webhook` and `dead`, which only mansio writes |
 | `subscribe` | read messages | any topic |
 | `claim` | read messages, `work_pull` from the queue, and `work_extend`, `work_ack`, `work_fail` and `work_release` its own leases | `work.<queue>` |
 | `ack` | `alerts_ack` | `alerts` |

@@ -173,7 +173,7 @@ const IDEMPOTENCY_KEY: Param = optional(
 const ID_ALERT: Param = optional(
     "id",
     Kind::Text,
-    "The id to give it, a lowercase UUID. Sending the same id again is how a lost answer is safely retried.",
+    "The id to give it, a lowercase UUID. Give an id to make the publish safe to send again: a repeat of the id answers 409, which means the first one was stored.",
 );
 const ID_EVENT: Param = optional(
     "id",

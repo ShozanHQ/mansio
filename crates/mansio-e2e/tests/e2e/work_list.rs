@@ -192,6 +192,26 @@ async fn work_list_shows_one_leased_and_two_claimable_in_publish_order() -> anyh
     assert_eq!(status, StatusCode::OK);
     assert_eq!(as_reader, page, "the admin and a subscriber read the same");
 
+    let claimer = target
+        .issue(
+            "agent",
+            "claimer",
+            &json!([{"topic": "work.listing", "verbs": ["claim"]}]),
+            None,
+        )
+        .await?;
+    let (status, as_claimer) = get(target, &claimer.token, &format!("work/{QUEUE}/items")).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(as_claimer, page, "the admin and a claimer read the same");
+    let (status, shown) = get(
+        target,
+        &claimer.token,
+        &format!("work/{QUEUE}/items/{}", world.ids[1]),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shown["state"], "claimable");
+
     assert_eq!(ids(&page), world.ids);
     assert_eq!(states(&page), ["leased", "claimable", "claimable"]);
     let items = page["items"].as_array().context("items")?;
