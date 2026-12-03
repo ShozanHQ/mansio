@@ -368,6 +368,32 @@ mod tests {
     }
 
     #[test]
+    fn watch_takes_wait_and_until_caught_up_as_flags() {
+        assert_eq!(
+            Value::Object(watch_args(&["--wait", "30", "--until-caught-up"])),
+            json!({
+                "tenant": "acme",
+                "topic": "facts.build",
+                "wait": 30,
+                "until_caught_up": true,
+            })
+        );
+        assert!(!watch_args(&["--wait", "30"]).contains_key("until_caught_up"));
+        assert!(
+            parse(&[
+                "watch",
+                "--tenant",
+                "acme",
+                "--topic",
+                "facts.build",
+                "--until-caught-up",
+                "yes",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn work_run_takes_the_words_after_the_double_dash_and_needs_them() {
         let claim = [
             "work",

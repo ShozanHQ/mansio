@@ -397,6 +397,16 @@ impl Op {
                     "Stop after this many envelopes; with a command, envelopes whose command exited 0.",
                 ),
                 optional(
+                    "wait",
+                    Kind::Int,
+                    "Stop after this many seconds, checked while waiting and before each envelope: exit 0, or 5 when --limit was given and fewer envelopes came. A command already running for an envelope finishes first.",
+                ),
+                optional(
+                    "until_caught_up",
+                    Kind::Bool,
+                    "Exit 0 the first time a read finds nothing new: handle what is waiting, then stop. On a topic nobody has published to that is at once.",
+                ),
+                optional(
                     "command",
                     Kind::Argv,
                     "A command to run for each envelope, after --: the envelope is its standard input, and the place moves only when it exits 0.",
@@ -658,6 +668,8 @@ impl<'a> Args<'a> {
             consumer,
             from: from.unwrap_or(0),
             limit: self.int("limit"),
+            wait: self.int("wait"),
+            until_caught_up: self.flag("until_caught_up"),
             command: self.command(),
         })
     }
@@ -720,6 +732,10 @@ pub struct WatchArgs {
     pub from: u64,
     /// Stop after this many envelopes.
     pub limit: Option<u64>,
+    /// Stop after this many seconds.
+    pub wait: Option<u64>,
+    /// Stop at the first read that finds nothing new.
+    pub until_caught_up: bool,
     /// The command to run for each envelope, its program first; empty for
     /// none.
     pub command: Vec<String>,
@@ -1407,6 +1423,46 @@ mod tests {
             let values = object(json!({"tenant": "acme", "topic": "facts.build", "command": bad}));
             let error = Args::check(Op::Watch, &values).unwrap_err().to_string();
             assert!(error.contains("command must be a list of words"), "{error}");
+        }
+    }
+
+    #[test]
+    fn watch_takes_a_wait_and_until_caught_up() {
+        let both = object(json!({
+            "tenant": "acme",
+            "topic": "alerts",
+            "wait": 5,
+            "until_caught_up": true,
+        }));
+        let watched = Args::check(Op::Watch, &both).unwrap().watch().unwrap();
+        assert_eq!(watched.wait, Some(5));
+        assert!(watched.until_caught_up);
+
+        let neither = object(json!({"tenant": "acme", "topic": "alerts"}));
+        let watched = Args::check(Op::Watch, &neither).unwrap().watch().unwrap();
+        assert_eq!(watched.wait, None);
+        assert!(!watched.until_caught_up);
+
+        for off in [json!(false), json!(null)] {
+            let values =
+                object(json!({"tenant": "acme", "topic": "alerts", "until_caught_up": off}));
+            let watched = Args::check(Op::Watch, &values).unwrap().watch().unwrap();
+            assert!(!watched.until_caught_up);
+        }
+
+        for (bad, why) in [
+            (
+                json!({"tenant": "acme", "topic": "alerts", "until_caught_up": "yes"}),
+                "until_caught_up must be true or false",
+            ),
+            (
+                json!({"tenant": "acme", "topic": "alerts", "wait": -1}),
+                "wait must be a whole number, zero or more",
+            ),
+        ] {
+            let values = object(bad);
+            let error = Args::check(Op::Watch, &values).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
         }
     }
 

@@ -436,14 +436,25 @@ async fn watch_resumes_with_the_same_consumer_with_nothing_missed_and_nothing_tw
         "cannot be used together",
     )
     .await?;
-    // A topic nobody has published to is not found.
-    refused(
-        &target,
-        Some(&target.token),
-        &["watch", "--tenant", &t, "--topic", "facts.nobody"],
-        "404",
-    )
-    .await?;
+    // A topic nobody has published to is read as empty: caught up at once.
+    assert!(
+        printed(
+            &run(
+                &target,
+                Some(&target.token),
+                &[
+                    "watch",
+                    "--tenant",
+                    &t,
+                    "--topic",
+                    "facts.nobody",
+                    "--until-caught-up"
+                ],
+            )
+            .await?
+        )?
+        .is_empty()
+    );
     Ok(())
 }
 
