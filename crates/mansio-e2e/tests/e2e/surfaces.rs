@@ -436,14 +436,25 @@ async fn watch_resumes_with_the_same_consumer_with_nothing_missed_and_nothing_tw
         "cannot be used together",
     )
     .await?;
-    // A topic nobody has published to is not found.
-    refused(
-        &target,
-        Some(&target.token),
-        &["watch", "--tenant", &t, "--topic", "facts.nobody"],
-        "404",
-    )
-    .await?;
+    // A topic nobody has published to is read as empty: caught up at once.
+    assert!(
+        printed(
+            &run(
+                &target,
+                Some(&target.token),
+                &[
+                    "watch",
+                    "--tenant",
+                    &t,
+                    "--topic",
+                    "facts.nobody",
+                    "--until-caught-up"
+                ],
+            )
+            .await?
+        )?
+        .is_empty()
+    );
     Ok(())
 }
 
@@ -1381,6 +1392,95 @@ async fn the_mcp_server_lists_the_tools_and_pulls_and_acks_work_over_stdio() -> 
         target.work_transitions().await?,
         ["claimed", "extended", "acked"]
     );
+    Ok(())
+}
+
+/// The MCP tool `poll` prints each message's offset beside its envelope with
+/// `offsets` true, and what it printed before without it.
+#[tokio::test]
+async fn the_mcp_poll_tool_prints_offsets_only_when_asked() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    let t = target.tenant.clone();
+    let mut offsets = Vec::new();
+    for n in 0..2 {
+        let body = json!({"source": "e2e", "type": format!("e2e.n{n}")});
+        offsets.push(crate::offset_of(
+            &target.publish("facts.build", &body).await?,
+        )?);
+    }
+    let (base, token) = (target.base.clone(), target.token.clone());
+    let binary = crate::cli_binary()?;
+    let from = offsets[0];
+
+    let talked = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut mcp = Mcp::start(&binary, &base, &token)?;
+        mcp.request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "e2e", "version": "1"}
+            }),
+        )?;
+        mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+        let args = json!({"tenant": t, "topic": "facts.build", "offset": from, "count": 10});
+        let plain = mcp.call(2, "poll", args.clone())?;
+        let mut on = args.clone();
+        on["offsets"] = json!(true);
+        let located = mcp.call(3, "poll", on)?;
+        let mut off = args.clone();
+        off["offsets"] = json!(false);
+        let off = mcp.call(4, "poll", off)?;
+        let mut bad = args;
+        bad["offsets"] = json!("yes");
+        let bad = mcp.call(5, "poll", bad)?;
+        let last: Value = serde_json::from_str(
+            located
+                .1
+                .lines()
+                .last()
+                .context("poll with offsets printed nothing")?,
+        )?;
+        let committed = mcp.call(
+            6,
+            "consumers_commit",
+            json!({
+                "tenant": t, "topic": "facts.build",
+                "consumer": "mcp-reader", "offset": last["offset"]
+            }),
+        )?;
+        let status = mcp.finish()?;
+        Ok((plain, located, off, bad, committed, status))
+    })
+    .await??;
+    let (plain, located, off, bad, committed, status) = talked;
+
+    assert!(!plain.0, "{}", plain.1);
+    let lines: Vec<&str> = plain.1.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", plain.1);
+    assert!(!located.0, "{}", located.1);
+    let with: Vec<&str> = located.1.lines().collect();
+    assert_eq!(with.len(), 2, "{}", located.1);
+    for (i, line) in with.iter().enumerate() {
+        assert_eq!(
+            *line,
+            format!(r#"{{"offset":{},"envelope":{}}}"#, offsets[i], lines[i])
+        );
+    }
+    assert_eq!(off, plain, "offsets false prints what no offsets prints");
+    assert!(
+        bad.0 && bad.1.contains("offsets must be true or false"),
+        "{}",
+        bad.1
+    );
+    assert!(!committed.0, "{}", committed.1);
+    let committed: Value = serde_json::from_str(&committed.1)?;
+    assert_eq!(
+        committed,
+        json!({"consumer": "mcp-reader", "offset": offsets[1], "next": offsets[1] + 1})
+    );
+    assert!(status.success(), "exit {status}");
     Ok(())
 }
 

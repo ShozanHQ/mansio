@@ -83,6 +83,8 @@ pub enum Kind {
     Text,
     /// A whole number, zero or more.
     Int,
+    /// A switch: on the command line a flag that takes no value, in the arguments of a call `true` or `false`. Off if not given.
+    Bool,
     /// Any JSON value. On the command line it is written as JSON. In the
     /// arguments of a call it is a `Value::String` holding the JSON text, so
     /// that a number in it is never read into a type that rewrites it.
@@ -370,6 +372,11 @@ impl Op {
                     Kind::Int,
                     "How many to read at most. The server decides if not given.",
                 ),
+                optional(
+                    "offsets",
+                    Kind::Bool,
+                    "Print each message as {\"offset\": N, \"envelope\": {...}}, the envelope as printed without it, so that the offset of the last message handled can be given to consumers_commit.",
+                ),
             ],
             Op::Watch => vec![
                 TENANT,
@@ -388,6 +395,16 @@ impl Op {
                     "limit",
                     Kind::Int,
                     "Stop after this many envelopes; with a command, envelopes whose command exited 0.",
+                ),
+                optional(
+                    "wait",
+                    Kind::Int,
+                    "Stop after this many seconds, checked while waiting and before each envelope: exit 0, or 5 when --limit was given and fewer envelopes came. A command already running for an envelope finishes first.",
+                ),
+                optional(
+                    "until_caught_up",
+                    Kind::Bool,
+                    "Exit 0 the first time a read finds nothing new: handle what is waiting, then stop. On a topic nobody has published to that is at once.",
                 ),
                 optional(
                     "command",
@@ -631,6 +648,11 @@ impl<'a> Args<'a> {
             .with_context(|| format!("{name} is required"))
     }
 
+    /// A switch: on only when it is `true`.
+    fn flag(&self, name: &str) -> bool {
+        self.get(name).and_then(Value::as_bool).unwrap_or(false)
+    }
+
     /// The `watch` arguments, which the streaming command reads.
     pub fn watch(&self) -> anyhow::Result<WatchArgs> {
         let consumer = self.parse_opt::<ConsumerName>("consumer")?;
@@ -646,6 +668,8 @@ impl<'a> Args<'a> {
             consumer,
             from: from.unwrap_or(0),
             limit: self.int("limit"),
+            wait: self.int("wait"),
+            until_caught_up: self.flag("until_caught_up"),
             command: self.command(),
         })
     }
@@ -674,6 +698,8 @@ fn kind_ok(param: &Param, value: &Value) -> anyhow::Result<()> {
             Value::String(text) if text.trim().parse::<u64>().is_ok() => Ok(()),
             _ => bail!("{name} must be a whole number, zero or more"),
         },
+        Kind::Bool if value.is_boolean() => Ok(()),
+        Kind::Bool => bail!("{name} must be true or false"),
         Kind::Json => match value {
             Value::String(text) => RawValue::from_string(text.clone())
                 .map(drop)
@@ -706,6 +732,10 @@ pub struct WatchArgs {
     pub from: u64,
     /// Stop after this many envelopes.
     pub limit: Option<u64>,
+    /// Stop after this many seconds.
+    pub wait: Option<u64>,
+    /// Stop at the first read that finds nothing new.
+    pub until_caught_up: bool,
     /// The command to run for each envelope, its program first; empty for
     /// none.
     pub command: Vec<String>,
@@ -763,8 +793,8 @@ fn items(answer: &RawValue, name: &str) -> anyhow::Result<Vec<Json>> {
         .map_err(|_| anyhow::anyhow!("the server's {name} is not a list"))
 }
 
-/// Read a topic from `offset`, with each message's offset. `watch` needs them
-/// and `poll` leaves them out.
+/// Read a topic from `offset`, with each message's offset. `watch` needs them,
+/// and `poll` prints them with `offsets`.
 ///
 /// # Errors
 ///
@@ -806,6 +836,14 @@ pub async fn read_messages(
             Ok((at, member(&message, "envelope")?))
         })
         .collect()
+}
+
+/// A message as `poll` prints it with `offsets`: its offset, then its envelope
+/// as the server sent it.
+#[derive(serde::Serialize)]
+struct Located<'a> {
+    offset: u64,
+    envelope: &'a RawValue,
 }
 
 /// Where a named consumer stands: the answer of `consumers_get`.
@@ -922,7 +960,18 @@ pub async fn run(
                 args.int("count"),
             )
             .await?;
-            Ok(read.into_iter().map(|(_, envelope)| envelope).collect())
+            if !args.flag("offsets") {
+                return Ok(read.into_iter().map(|(_, envelope)| envelope).collect());
+            }
+            read.into_iter()
+                .map(|(offset, envelope)| {
+                    serde_json::value::to_raw_value(&Located {
+                        offset,
+                        envelope: &envelope,
+                    })
+                    .context("writing a message with its offset")
+                })
+                .collect()
         }
         Op::WorkPublish => {
             let tenant: TenantId = args.parse("tenant")?;
@@ -1378,6 +1427,46 @@ mod tests {
     }
 
     #[test]
+    fn watch_takes_a_wait_and_until_caught_up() {
+        let both = object(json!({
+            "tenant": "acme",
+            "topic": "alerts",
+            "wait": 5,
+            "until_caught_up": true,
+        }));
+        let watched = Args::check(Op::Watch, &both).unwrap().watch().unwrap();
+        assert_eq!(watched.wait, Some(5));
+        assert!(watched.until_caught_up);
+
+        let neither = object(json!({"tenant": "acme", "topic": "alerts"}));
+        let watched = Args::check(Op::Watch, &neither).unwrap().watch().unwrap();
+        assert_eq!(watched.wait, None);
+        assert!(!watched.until_caught_up);
+
+        for off in [json!(false), json!(null)] {
+            let values =
+                object(json!({"tenant": "acme", "topic": "alerts", "until_caught_up": off}));
+            let watched = Args::check(Op::Watch, &values).unwrap().watch().unwrap();
+            assert!(!watched.until_caught_up);
+        }
+
+        for (bad, why) in [
+            (
+                json!({"tenant": "acme", "topic": "alerts", "until_caught_up": "yes"}),
+                "until_caught_up must be true or false",
+            ),
+            (
+                json!({"tenant": "acme", "topic": "alerts", "wait": -1}),
+                "wait must be a whole number, zero or more",
+            ),
+        ] {
+            let values = object(bad);
+            let error = Args::check(Op::Watch, &values).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+
+    #[test]
     fn arguments_are_checked_before_anything_is_sent() {
         let ok = object(json!({"tenant": "acme", "queue": "builds", "consumer": "w1"}));
         assert!(Args::check(Op::WorkPull, &ok).is_ok());
@@ -1418,6 +1507,11 @@ mod tests {
                 json!({"kind": "agent", "name": "a", "tenant": "acme", "scopes": "all"}),
                 "scopes must be a list",
             ),
+            (
+                Op::Poll,
+                json!({"tenant": "acme", "topic": "facts.build", "offsets": "yes"}),
+                "offsets must be true or false",
+            ),
         ] {
             let error = Args::check(op, &object(bad)).unwrap_err().to_string();
             assert!(error.contains(why), "{op:?}: {error}");
@@ -1436,6 +1530,21 @@ mod tests {
         }));
         let checked = Args::check(Op::WorkPull, &args).unwrap();
         assert_eq!(checked.int("wait"), Some(5));
+    }
+
+    #[test]
+    fn poll_offsets_is_on_only_when_true() {
+        let on = object(json!({"tenant": "acme", "topic": "facts.build", "offsets": true}));
+        assert!(Args::check(Op::Poll, &on).unwrap().flag("offsets"));
+        for off in [
+            json!({"tenant": "acme", "topic": "facts.build", "offsets": false}),
+            json!({"tenant": "acme", "topic": "facts.build", "offsets": null}),
+            json!({"tenant": "acme", "topic": "facts.build"}),
+        ] {
+            let values = object(off.clone());
+            let checked = Args::check(Op::Poll, &values).unwrap();
+            assert!(!checked.flag("offsets"), "{off}");
+        }
     }
 
     #[test]
