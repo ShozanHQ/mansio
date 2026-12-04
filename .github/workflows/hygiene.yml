@@ -4,13 +4,15 @@ name: hygiene
 # title becomes the body of the merge commit on main, so the check of them runs
 # when a pull request is edited as well. That is why hygiene is not in ci.yml:
 # every run of that one builds and restarts the whole stack, and an edit must
-# not start one. The job is named hygiene, which the ruleset requires.
+# not start one. The job is named hygiene, which the ruleset requires. The
+# release workflow starts it on the release branch with workflow_dispatch.
 
 on:
   push:
     branches: [main]
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -1514,7 +1514,10 @@ When it is not, `release-pr` opens or updates the release pull request
 (configured in `release-plz.toml`). The version comes from the `vX.Y.Z` tags,
 not from crates.io, and release-plz puts the version's heading in
 `CHANGELOG.md` over the hand-written notes under "Unreleased", which become
-that version's notes.
+that version's notes. Then `release-pr` starts `ci.yml` and `hygiene.yml` on
+the release branch, so the required checks run on the release pull request
+with no step by a person. Merging the release pull request stays the owner's
+step.
 
 When it is, the jobs in the `release` environment start, which the owner
 approves twice: for `tag`, then for `binaries` and `image`, which start after
