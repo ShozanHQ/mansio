@@ -1,9 +1,11 @@
-# release-plz: opens the release pull request (version bumps and CHANGELOG.md)
-# and publishes the crates. See .github/workflows/release.yml.
+# release-plz: opens the release pull request (version bumps and CHANGELOG.md).
+# See .github/workflows/release.yml.
 #
-# release-plz neither tags nor creates the GitHub release. The release workflow
-# creates the tag itself, as an annotated tag signed with an SSH key held in the
-# `release` environment; cargo-dist's archives and the image go on the release it creates.
+# release-plz neither tags, publishes crates nor creates the GitHub release. It
+# takes the last version from the `v*` tags (git_only), not from crates.io. The
+# release workflow creates the tag itself, as an annotated tag signed with an
+# SSH key held in the `release` environment; cargo-dist's archives and the
+# image go on the release it creates.
 
 [workspace]
 # One changelog at the root, written by the `mansio` package below.
@@ -12,14 +14,21 @@ git_tag_enable = false
 git_release_enable = false
 # Used to find the commit of the last release. The tag is made by the workflow.
 git_tag_name = "v{{ version }}"
+# Versions come from the tags named by git_tag_name, so release-plz neither
+# reads nor publishes to crates.io. Putting crates back is its own change.
+git_only = true
 # Off: the release workflow does not install cargo-semver-checks. The `semver`
 # job of ci.yml runs it on every pull request instead.
 semver_check = false
 pr_name = "chore: release v{{ version }}"
 
 [changelog]
+# The entry is the version's heading only: release-plz puts it right below
+# `## [Unreleased]`, over the hand-written notes, which become the version's.
+body = "## [{{ version }}] - {{ timestamp | date(format=\"%Y-%m-%d\") }}"
 # The history is not in the conventional commit style (a squash commit's title
-# is the pull request's title), so every commit is listed, under one heading.
+# is the pull request's title), so every commit falls under one heading. The
+# commits are still parsed; the body above does not print them.
 commit_parsers = [{ message = ".*", group = "Changed" }]
 
 [[package]]

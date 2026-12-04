@@ -28,13 +28,16 @@ All notable changes to mansio are listed here. The format follows
   mansio-server names `MANSIO_TOKEN` and `MANSIO_IGGY_PASSWORD`, and
   `provision-admin` names `IGGY_ROOT_PASSWORD`. The warning never shows the
   value.
-- A release pipeline: release-plz opens the release pull request, merging it
-  publishes the crates through crates.io trusted publishing and creates a
-  signed `vX.Y.Z` tag, and the release carries `mansio` archives for macOS,
-  Linux and Windows and a multi-arch `ghcr.io/shozanhq/mansio-server` image.
-  Every archive and the image have a build provenance attestation; the image is
-  signed with cosign and carries a CycloneDX SBOM. See "Verify a release" in the
-  README.
+- A release pipeline: release-plz opens the release pull request, takes the
+  version from the `vX.Y.Z` tags and writes the version's heading over the
+  notes under "Unreleased"; merging it creates a signed `vX.Y.Z` tag. The
+  release carries `mansio` archives for macOS and Linux, an `install.sh` that
+  picks the archive for the machine and checks its checksum, and a multi-arch
+  `ghcr.io/shozanhq/mansio-server` image. No crate is published to crates.io
+  and there is no Windows build. Every archive and the image have a build
+  provenance attestation; the image is signed with cosign and carries a
+  CycloneDX SBOM. See "Install" and "Verify a release" in the README, and
+  `docs/quickstart.md` for a first worker.
 
 ### Changed
 

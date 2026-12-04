@@ -82,6 +82,7 @@ fn workspace_keys_are_known() {
             "git_tag_enable",
             "git_release_enable",
             "git_tag_name",
+            "git_only",
             "semver_check",
             "pr_name",
         ],
@@ -113,6 +114,32 @@ fn package_keys_are_known() {
             found.unwrap_or_default()
         );
     }
+}
+
+// These two keys carry the release's decisions: a later edit to
+// release-plz.toml must not undo them in silence.
+#[test]
+fn versions_come_from_tags_and_no_crate_is_published() {
+    let doc = load();
+    assert_eq!(
+        doc["workspace"]["git_only"].as_bool(),
+        Some(true),
+        "release-plz.toml [workspace] must set git_only = true"
+    );
+}
+
+#[test]
+fn the_changelog_entry_is_the_version_heading_only() {
+    let doc = load();
+    let body = doc["changelog"]["body"].as_str().unwrap_or_default();
+    assert!(
+        body.contains("## [{{ version }}]"),
+        "release-plz.toml [changelog] body is not the version's heading: {body:?}"
+    );
+    assert!(
+        !body.contains("commit"),
+        "release-plz.toml [changelog] body prints commits: {body:?}"
+    );
 }
 
 #[test]
