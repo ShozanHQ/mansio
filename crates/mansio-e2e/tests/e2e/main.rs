@@ -25,6 +25,7 @@ mod restart;
 #[cfg(unix)]
 mod runner;
 mod surfaces;
+mod watch_until;
 #[cfg(unix)]
 mod watcher;
 mod webhooks;
@@ -516,6 +517,152 @@ async fn the_cli_keeps_numbers_in_data_exactly_as_published() -> anyhow::Result<
         String::from_utf8_lossy(&polled.stderr)
     );
     assert_eq!(raw_data(&String::from_utf8(polled.stdout)?)?, DATA);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cli_prints_offsets_with_the_envelopes_only_when_asked() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    let mut offsets = Vec::new();
+    for n in 0..3 {
+        let body = json!({"source": "e2e", "type": format!("e2e.n{n}")});
+        offsets.push(offset_of(&target.publish("facts.build", &body).await?)?);
+    }
+    let from = offsets[0].to_string();
+    let poll = |with_offsets: bool| {
+        let mut words = vec![
+            "poll".to_owned(),
+            "--tenant".to_owned(),
+            target.tenant.clone(),
+            "--topic".to_owned(),
+            "facts.build".to_owned(),
+            "--offset".to_owned(),
+            from.clone(),
+            "--count".to_owned(),
+            "10".to_owned(),
+        ];
+        if with_offsets {
+            words.push("--offsets".to_owned());
+        }
+        words
+    };
+    let lines = |output: &Output| -> anyhow::Result<Vec<String>> {
+        ensure!(
+            output.status.success(),
+            "mansio failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout.clone())?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+
+    let plain = lines(&run_cli(&target, poll(false)).await?)?;
+    assert_eq!(plain.len(), 3, "{plain:?}");
+    for (n, line) in plain.iter().enumerate() {
+        let envelope: Value = serde_json::from_str(line)?;
+        assert_eq!(envelope["type"], format!("e2e.n{n}"));
+    }
+
+    let located = lines(&run_cli(&target, poll(true)).await?)?;
+    assert_eq!(located.len(), 3, "{located:?}");
+    for (i, line) in located.iter().enumerate() {
+        assert_eq!(
+            *line,
+            format!(r#"{{"offset":{},"envelope":{}}}"#, offsets[i], plain[i])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reader_keeps_its_place_by_committing_the_offsets_poll_prints() -> anyhow::Result<()> {
+    let target = Target::start().await?;
+    let mut offsets = Vec::new();
+    for n in 0..3 {
+        let body = json!({"source": "e2e", "type": format!("e2e.n{n}")});
+        offsets.push(offset_of(&target.publish("facts.build", &body).await?)?);
+    }
+    let poll = |from: u64, count: Option<u64>| {
+        let mut words = vec![
+            "poll".to_owned(),
+            "--tenant".to_owned(),
+            target.tenant.clone(),
+            "--topic".to_owned(),
+            "facts.build".to_owned(),
+            "--offset".to_owned(),
+            from.to_string(),
+        ];
+        if let Some(count) = count {
+            words.extend(["--count".to_owned(), count.to_string()]);
+        }
+        words.push("--offsets".to_owned());
+        words
+    };
+    let consumers = |verb: &str, offset: Option<u64>| {
+        let mut words = vec![
+            "consumers".to_owned(),
+            verb.to_owned(),
+            "--tenant".to_owned(),
+            target.tenant.clone(),
+            "--topic".to_owned(),
+            "facts.build".to_owned(),
+            "--consumer".to_owned(),
+            "reader".to_owned(),
+        ];
+        if let Some(offset) = offset {
+            words.extend(["--offset".to_owned(), offset.to_string()]);
+        }
+        words
+    };
+
+    let first = run_cli(&target, poll(offsets[0], Some(2))).await?;
+    ensure!(
+        first.status.success(),
+        "mansio failed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stdout = String::from_utf8(first.stdout)?;
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(lines.len(), 2, "{stdout}");
+    let handled = lines[1]["offset"]
+        .as_u64()
+        .context("the last line has no offset")?;
+    assert_eq!(handled, offsets[1]);
+
+    let committed = only_line(&run_cli(&target, consumers("commit", Some(handled))).await?)?;
+    assert_eq!(
+        committed,
+        json!({"consumer": "reader", "offset": offsets[1], "next": offsets[1] + 1})
+    );
+    let got = only_line(&run_cli(&target, consumers("get", None)).await?)?;
+    assert_eq!(got, committed);
+    let next = got["next"].as_u64().context("get answered no next")?;
+
+    let second = only_line(&run_cli(&target, poll(next, None)).await?)?;
+    assert_eq!(second["offset"], json!(offsets[2]));
+    assert_eq!(second["envelope"]["type"], "e2e.n2");
+
+    let committed = only_line(&run_cli(&target, consumers("commit", Some(offsets[2]))).await?)?;
+    assert_eq!(committed["next"], json!(offsets[2] + 1));
+    let next = committed["next"]
+        .as_u64()
+        .context("commit answered no next")?;
+    let last = run_cli(&target, poll(next, None)).await?;
+    ensure!(
+        last.status.success(),
+        "mansio failed: {}",
+        String::from_utf8_lossy(&last.stderr)
+    );
+    assert!(
+        last.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&last.stdout)
+    );
     Ok(())
 }
 

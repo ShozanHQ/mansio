@@ -175,6 +175,8 @@ jobs:
         run: .github/scripts/demo-check-test.sh
       - name: A release's walkthrough list names its demos and the pull requests in none
         run: bash .github/scripts/release-walkthroughs-test.sh
+      - name: Run every how-to page
+        run: bash .github/scripts/how-to-check.sh
 
   # The steps and the settings of the throwaway stack are in
   # .github/actions/e2e, which the weekly run against Iggy's edge build in

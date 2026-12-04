@@ -19,6 +19,10 @@ a [command line](#the-cli) and an [MCP server](#mcp) for agents, [server-sent
 events](#server-sent-events) for a dashboard, and [signed
 webhooks](#webhooks) for software that will not hold a connection.
 
+The [how-tos](docs/how-to/README.md) show agents working together with
+mansio alone, nothing else installed, in steps you can run; CI runs every
+page.
+
 What shipped each week, with steps you can run on your own machine without
 Docker, is in [`docs/demos/`](docs/demos/). CI runs the newest one.
 To install the command line and run a first worker, see [docs/quickstart.md](docs/quickstart.md); CI runs it too.
@@ -376,6 +380,11 @@ mansio webhooks list --tenant acme
 mansio webhooks rotate --id WEBHOOKID
 ```
 
+- `poll --offsets` prints each message as `{"offset":N,"envelope":{...}}`,
+  the envelope as `poll` prints it without the flag. A reader that keeps its
+  place with a named consumer commits the offset of the last line it handled
+  (`consumers commit --offset N`), and starts its next poll at the `next`
+  that `consumers get` answers (see [Consumers](#consumers)).
 - `work pull --wait SECONDS` and `work run --wait SECONDS` look again every
   `MANSIO_POLL_INTERVAL_MILLIS` until an item can be claimed or the wait ends.
 - `watch --tenant T --topic X --consumer NAME` prints one envelope a line from
@@ -387,8 +396,17 @@ mansio webhooks rotate --id WEBHOOKID
   SIGTERM it finishes the line it is on, commits it and exits 0; a second
   signal while it does ends it at once, without the commit, with status 130.
   `--from OFFSET` starts at an offset and keeps no place (the default is 0),
-  and `--limit N` stops after N envelopes. A topic nobody has published to is
-  a 404.
+  and `--limit N` stops after N envelopes. A topic nobody has published to yet
+  is read as empty, so the watch waits for its first message (a `poll` of it is
+  still a 404); any other refusal, such as a 403 for a topic the credential may
+  not read, ends the watch with status 1. `--wait SECONDS` ends the watch once
+  that many seconds have passed: with exit 0, or with status 5 if `--limit N`
+  was given and fewer than N envelopes were handled. It is checked while the
+  watch waits and before each envelope, so a command already running for an
+  envelope is let finish, and run again if it fails, as below.
+  `--until-caught-up` ends the watch with exit 0 the first time a read finds
+  nothing new: it handles what is waiting and stops, at once on a topic nobody
+  has published to. With both, whichever comes first ends it.
 - `watch ... -- CMD [ARGS...]` runs a command for each envelope, in order:
 
   ```sh
@@ -412,6 +430,16 @@ mansio webhooks rotate --id WEBHOOKID
   second signal kills it and exits 130. A work item that is retried is
   published again to its queue as a new envelope, so a watcher of
   `work.<queue>` runs its command once for each attempt.
+
+  `watch` exits:
+
+  | Status | Meaning |
+  |---|---|
+  | `0` | A signal stopped it, `--limit` was reached, `--wait` ran out with no `--limit`, `--until-caught-up` found nothing new, or whoever read its output went away. |
+  | `1` | An error: the server refused (a 403, for one) or could not be reached, or a command could not be started. |
+  | `3` | The command failed `MANSIO_WATCH_ATTEMPTS` times for one envelope. |
+  | `5` | `--wait` ran out before `--limit` envelopes were handled. |
+  | `130` | A second signal ended it. |
 - `work run --tenant T --queue Q --consumer C [--wait SECONDS] -- CMD [ARGS...]`
   claims one item as `work pull` does and runs a command for it. With no item
   it runs nothing and exits 0.
@@ -646,10 +674,11 @@ curl -H "Authorization: Bearer $MANSIO_TOKEN" \
 ```
 
 `work_list` and `work_show` read the state claims are decided from, and change
-nothing. They need what `poll` of `work.<queue>` needs: a `subscribe` grant on
-it, or the admin token. A credential that may not read it, or one of another
-tenant, gets a 403. With servers sharing a broker only the tenant's owner
-answers, as for a claim, and another server answers 503.
+nothing. They need what `poll` of `work.<queue>` needs: a `subscribe` or
+`claim` grant on it (or `approve` on `work.approvals`), or the admin token. A
+credential that may not read it, or one of another tenant, gets a 403. With
+servers sharing a broker only the tenant's owner answers, as for a claim, and
+another server answers 503.
 
 | `state` | The item is | Set only in this state |
 |---|---|---|
@@ -1091,7 +1120,7 @@ whole stream.
 
 | Verb | Lets the principal | On |
 |---|---|---|
-| `publish` | publish through the server: `messages`, `work_publish`, `alerts_publish` | any topic except `facts.work`, `facts.alert`, `facts.principal` and `dead`, which only mansio writes |
+| `publish` | publish through the server: `messages`, `work_publish`, `alerts_publish` | any topic except `facts.work`, `facts.alert`, `facts.principal`, `facts.webhook` and `dead`, which only mansio writes |
 | `subscribe` | read messages | any topic |
 | `claim` | read messages, `work_pull` from the queue, and `work_extend`, `work_ack`, `work_fail` and `work_release` its own leases | `work.<queue>` |
 | `ack` | `alerts_ack` | `alerts` |
