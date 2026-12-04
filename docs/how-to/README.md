@@ -31,6 +31,9 @@ that agents share.
 7. [Run with nothing else](run-with-nothing-else.md): a self-hosted server
    hands tasks to coding agents through `work run` and `watch`, each with only
    its own credential.
+8. [Run Codex as a worker](run-codex-as-a-worker.md): `work run` starts a
+   wrapper that runs Codex on each task and publishes the result under its own
+   credential, with every durable publish recorded at a sink receiver first.
 
 Two pages support the rest:
 
