@@ -126,6 +126,10 @@ MANSIO_BROKER=memory MANSIO_TOKEN=dev MANSIO_SINK_PATH= cargo run -p mansio-serv
 An empty `MANSIO_SINK_PATH` turns the file sink off; otherwise every durable
 publish is also appended to `mansio-sink.jsonl`.
 
+To record at a receiver instead, with the token it issued in a file, add
+`MANSIO_SINK_URL=http://127.0.0.1:7171/v1/sink MANSIO_SINK_TOKEN_FILE=sink-token`;
+[docs/sink.md](docs/sink.md) is the protocol a receiver speaks.
+
 ### What the file sink guarantees
 
 - Each record is one complete line of CloudEvents JSON, written in a single
@@ -1263,6 +1267,11 @@ Every limit, interval and switch is a variable. Nothing else is configured.
 | `MANSIO_CREDENTIAL_FOLLOW_MILLIS` | `1000` | The soonest the principals log is read again for a token the registry does not know, so that tokens never issued cannot make the server read it at every request. Also how long a broker user no record owns is left before it is deleted, when servers share a broker. |
 | `MANSIO_SINK_PATH` | `mansio-sink.jsonl` (`/data/sink.jsonl` in the image) | JSON Lines file that every durable publish is appended to before it is published. Empty turns the sink off. |
 | `MANSIO_SINK_SYNC` | `true` | `true` or `false`. Whether the sink syncs each record to disk before the publish goes on. `false` is for development: a crash can lose recent records. |
+| `MANSIO_SINK_URL` | unset | The receiver of the HTTP sink, an `http://` URL with no user information: each durable publish is POSTed there and published with the record it answers ([docs/sink.md](docs/sink.md)). Set together with a non-empty `MANSIO_SINK_PATH` the server refuses to start, so set `MANSIO_SINK_PATH=` beside it in the image. `https://` is refused until TLS comes in a later version. |
+| `MANSIO_SINK_TOKEN_FILE` | unset | Required with `MANSIO_SINK_URL`: the file holding the bearer token the receiver issued, read once at start, trailing whitespace removed. A missing, unreadable or empty file refuses the start. |
+| `MANSIO_SINK_TIMEOUT_MILLIS` | `5000` | From 1 to 600000. The whole request to the receiver, connect included; no complete answer in time refuses the publish with a 503. |
+| `MANSIO_SINK_ANSWER_MAX_BYTES` | `4096` | At least 2. The longest answer body read from the receiver; a longer one refuses the publish with a 503. |
+| `MANSIO_SINK_ALLOW_CLEARTEXT` | `false` | `true` or `false`. With `false`, a `MANSIO_SINK_URL` whose host is not loopback (127.0.0.0/8, `::1` or `localhost`) refuses the start. `true` sends plain HTTP to any host, for a network you trust. |
 | `MANSIO_METRICS` | `true` | `true` or `false`. Whether `GET /metrics` is served and the counters behind it are kept. `false` makes `/metrics` a 404. The request log is written either way; see [Request log and metrics](#request-log-and-metrics). |
 | `MANSIO_MAX_BODY_BYTES` | `1048576` | Largest request body; a larger one is a 413. Iggy has a cap of its own on a message payload, 64 000 000 bytes (the stored envelope, not the body's `data` alone), and a body over it is refused by Iggy as a 502, which a client does not retry. A value above about 64 000 000 lets a body reach that refusal; a value below it makes this setting the limit. Raise it only when messages are that large: Iggy holds a whole message in memory. |
 | `MANSIO_POLL_DEFAULT_COUNT` | `100` | Envelopes a poll returns when `count` is not given. |
