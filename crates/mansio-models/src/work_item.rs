@@ -171,6 +171,14 @@ pub const RELEASE_KEEPS_ATTEMPT: &str =
     "an item given back by its holder is acked on its first attempt";
 pub const RELEASES_CAPPED: &str = "an item is given back at most the cap in a row on one attempt";
 
+/// Whether the item has ended: acked once, or dead once.
+///
+/// Shared by [`WorkItem`]'s `eventually` rule and by tests that wrap the
+/// model, so a seeded copy cannot drift from the engine's condition.
+pub fn item_ends(s: &Item) -> bool {
+    s.acks == 1 || s.dead == 1
+}
+
 /// The bounds that keep the check finite.
 const RESTARTS: u8 = 1;
 const LOST: u8 = 1;
@@ -538,7 +546,7 @@ impl Model for WorkItem {
                         && s.live_leases() == 0);
                 within && dead_only_when_spent && nowhere_else
             }),
-            Property::eventually(ENDS, |_, s: &Item| s.acks == 1 || s.dead == 1),
+            Property::eventually(ENDS, |_, s: &Item| item_ends(s)),
             Property::sometimes(RETRY_ACKED, |_, s: &Item| s.acks == 1 && s.attempt >= 2),
             Property::sometimes(REACHES_DEAD, |_, s: &Item| s.dead == 1),
             Property::sometimes(RELEASE_KEEPS_ATTEMPT, |_, s: &Item| {

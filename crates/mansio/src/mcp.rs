@@ -37,6 +37,7 @@ fn property(param: &Param) -> Value {
     match param.kind {
         Kind::Text => json!({"type": "string", "description": param.help}),
         Kind::Int => json!({"type": "integer", "minimum": 0, "description": param.help}),
+        Kind::Bool => json!({"type": "boolean", "description": param.help}),
         Kind::Json => json!({"description": param.help}),
         Kind::Argv => json!({
             "type": "array",
@@ -434,6 +435,14 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(!id.contains("409") && id.contains("idempotency_key"));
+        let alerts = listed
+            .iter()
+            .find(|t| t["name"] == "alerts_publish")
+            .unwrap();
+        let alert_id = alerts["inputSchema"]["properties"]["id"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(alert_id.contains("409") && !alert_id.contains("safely retried"));
 
         let create = listed
             .iter()
@@ -443,6 +452,18 @@ mod tests {
             create["inputSchema"]["properties"]["scopes"]["type"],
             "array"
         );
+
+        let poll = listed.iter().find(|t| t["name"] == "poll").unwrap();
+        let schema = &poll["inputSchema"];
+        assert_eq!(schema["properties"]["offsets"]["type"], "boolean");
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        required.sort_unstable();
+        assert_eq!(required, ["tenant", "topic"]);
     }
 
     #[tokio::test]
@@ -532,5 +553,22 @@ mod tests {
         assert!(answer_line(&client, quiet).await.is_none());
         let empty = answer_line(&client, b"[]").await.unwrap();
         assert!(empty.contains("-32600"), "{empty}");
+    }
+
+    #[test]
+    fn the_mcp_guides_name_every_tool() {
+        for guide in ["mcp-claude-code.md", "mcp-codex.md"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs")
+                .join(guide);
+            let text = std::fs::read_to_string(path).unwrap();
+            for tool in tools() {
+                let name = tool["name"].as_str().unwrap();
+                assert!(
+                    text.contains(&format!("`{name}`")),
+                    "{guide} does not name the tool {name}"
+                );
+            }
+        }
     }
 }

@@ -19,6 +19,18 @@
 //! envelope is taken: a command that is running is let finish, and is not run
 //! again if it fails. A second signal kills the command, reaps it, and exits
 //! 130.
+//!
+//! A topic nobody has published to yet is read as empty: the server answers
+//! 404 for it, and the watch starts a consumer at offset 0 and reads again
+//! after the poll interval, so it waits for the first message. Any other
+//! refusal, such as a 403, ends it with status 1.
+//!
+//! With `--wait SECONDS` the watch ends once that many seconds have passed,
+//! checked before each read, before each envelope and while it waits: with
+//! exit 0, or with status 5 when `--limit` was given and not reached. An
+//! envelope already taken is finished first, its command's runs included; one
+//! not taken is neither printed nor committed. With `--until-caught-up` it
+//! ends with exit 0 the first time a read finds nothing new.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -28,15 +40,18 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::child;
-use crate::client::{Client, Json};
+use crate::client::{Client, Json, Refused};
 use crate::ops::{WatchArgs, consumer_commit, consumer_state, read_messages};
 
 /// The status of a watch that a second signal ended.
 const KILLED: i32 = 130;
 /// The status of a watch whose command failed as many times as it may.
 const GAVE_UP: u8 = 3;
+/// The status of a watch whose --wait ran out before --limit envelopes came.
+const TIMED_OUT: u8 = 5;
 
 /// No signal has come.
 const RUNNING: u8 = 0;
@@ -258,44 +273,103 @@ fn retry_wait(client: &Client, failures: u64) -> Duration {
         .min(client.watch_retry_cap())
 }
 
-/// Follow the topic until a signal, the limit, or an error.
+/// Whether a refusal says that the topic is not there: nobody has published
+/// to it yet.
+fn not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|refused| refused.status.as_u16() == 404)
+}
+
+/// Whether the deadline, if there is one, has passed.
+fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Completes when the deadline passes; never when there is none.
+async fn reached(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// How a watch whose --wait ran out ends: 0, or `TIMED_OUT` when a --limit
+/// was given, which it has not reached.
+fn time_up(args: &WatchArgs, printed: u64) -> ExitCode {
+    match args.limit {
+        Some(limit) => {
+            eprintln!("mansio: --wait ran out after {printed} of {limit} envelopes");
+            ExitCode::from(TIMED_OUT)
+        }
+        None => ExitCode::SUCCESS,
+    }
+}
+
+/// Follow the topic until a signal, the limit, the wait, the first empty read
+/// with `--until-caught-up`, or an error.
+///
+/// A topic nobody has published to yet is read as empty, so the watch waits
+/// for its first message. When `--wait` runs out the exit is 0, or the status
+/// 5 when `--limit` was given and not reached.
 ///
 /// # Errors
 ///
-/// Fails with the server's reason if it refuses, and with the network's if it
-/// cannot be reached even after the retries, and with the system's if the
-/// command cannot be started. A reader that has gone away (a closed pipe) is
-/// not a failure. A command that failed as many times as it may is the exit
-/// status 3.
+/// Fails with the server's reason if it refuses (a 404 for a topic nobody has
+/// published to aside), and with the network's if it cannot be reached even
+/// after the retries, and with the system's if the command cannot be started.
+/// A reader that has gone away (a closed pipe) is not a failure. A command
+/// that failed as many times as it may is the exit status 3.
 pub async fn watch(client: &Client, args: WatchArgs) -> anyhow::Result<ExitCode> {
     if args.limit == Some(0) {
         return Ok(ExitCode::SUCCESS);
     }
     let stop = Stop::listen();
+    let deadline = args
+        .wait
+        .and_then(|seconds| Instant::now().checked_add(Duration::from_secs(seconds)));
     let mut next = match &args.consumer {
-        Some(consumer) => {
-            let state = consumer_state(client, &args.tenant, &args.topic, consumer).await?;
-            serde_json::from_str::<serde_json::Value>(state.get())?["next"]
+        Some(consumer) => match consumer_state(client, &args.tenant, &args.topic, consumer).await {
+            Ok(state) => serde_json::from_str::<serde_json::Value>(state.get())?["next"]
                 .as_u64()
-                .unwrap_or(0)
-        }
+                .unwrap_or(0),
+            // Nobody has published to the topic yet: start at its first message.
+            Err(error) if not_found(&error) => 0,
+            Err(error) => return Err(error),
+        },
         None => args.from,
     };
     let mut printed = 0_u64;
     let stdout = io::stdout();
     while !stop.is_set() {
+        if passed(deadline) {
+            return Ok(time_up(&args, printed));
+        }
         let read = tokio::select! {
-            read = read_messages(client, &args.tenant, &args.topic, next, None) => read?,
+            read = read_messages(client, &args.tenant, &args.topic, next, None) => match read {
+                Ok(read) => read,
+                // Nobody has published to the topic yet: there is nothing to read.
+                Err(error) if not_found(&error) => Vec::new(),
+                Err(error) => return Err(error),
+            },
             () = stop.wait() => return Ok(ExitCode::SUCCESS),
+            () = reached(deadline) => return Ok(time_up(&args, printed)),
         };
         if read.is_empty() {
+            if args.until_caught_up {
+                return Ok(ExitCode::SUCCESS);
+            }
             tokio::select! {
                 () = tokio::time::sleep(client.poll_interval()) => {}
                 () = stop.wait() => return Ok(ExitCode::SUCCESS),
+                () = reached(deadline) => return Ok(time_up(&args, printed)),
             }
             continue;
         }
         for (offset, envelope) in read {
+            if passed(deadline) {
+                return Ok(time_up(&args, printed));
+            }
             if !args.command.is_empty() {
                 match run_command(client, &args, &stop, offset, &envelope).await? {
                     Outcome::Done => {}
