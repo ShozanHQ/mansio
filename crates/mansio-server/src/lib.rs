@@ -3,7 +3,8 @@
 //! A host application embeds it by building a [`Server`] over its own
 //! [`Broker`](mansio_core::Broker) and [`Sink`](mansio_core::Sink) and
 //! calling [`Server::serve`]. The `mansio-server` binary does that with the
-//! settings in [`Settings`] and a JSON Lines [`FileSink`].
+//! settings in [`Settings`] and a JSON Lines [`FileSink`], or an
+//! [`HttpSink`] that records at a receiver (docs/sink.md).
 //!
 //! Besides publishing and polling, the server runs the [`Engine`]: work items
 //! with claim, lease, acknowledgement, retry with backoff and a dead topic,
@@ -32,6 +33,7 @@ mod events_api;
 mod facts;
 #[cfg(feature = "fuzzing")]
 pub mod fuzz;
+mod http_sink;
 mod idempotency;
 mod metrics;
 mod ownership;
@@ -59,11 +61,14 @@ pub use credentials::Credentials;
 pub use cursors::Cursors;
 pub use engine::{Engine, Holder};
 pub use error::ApiError;
+pub use http_sink::HttpSink;
 pub use settings::{
-    Backend, CredentialSettings, DEFAULT_LISTEN, DEFAULT_METRICS, DEFAULT_SINK_PATH,
-    DEFAULT_SINK_SYNC, DEFAULT_SNAPSHOT_DIR, DEFAULT_SNAPSHOT_INTERVAL_SECONDS,
-    DEFAULT_TOKEN_PRINCIPAL, Limits, Settings, SettingsError, StreamSettings, WebhookSettings,
-    WorkSettings, development_defaults, provision_development_defaults, retention_warning,
+    Backend, CredentialSettings, DEFAULT_LISTEN, DEFAULT_METRICS, DEFAULT_SINK_ALLOW_CLEARTEXT,
+    DEFAULT_SINK_ANSWER_MAX_BYTES, DEFAULT_SINK_PATH, DEFAULT_SINK_SYNC,
+    DEFAULT_SINK_TIMEOUT_MILLIS, DEFAULT_SNAPSHOT_DIR, DEFAULT_SNAPSHOT_INTERVAL_SECONDS,
+    DEFAULT_TOKEN_PRINCIPAL, HttpSinkSettings, Limits, MAX_SINK_TIMEOUT_MILLIS, Settings,
+    SettingsError, StreamSettings, WebhookSettings, WorkSettings, development_defaults,
+    provision_development_defaults, retention_warning,
 };
 pub use sink::{FileSink, SinkOpenError};
 pub use webhooks::Webhooks;

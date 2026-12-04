@@ -24,6 +24,8 @@ mod receiver;
 mod restart;
 #[cfg(unix)]
 mod runner;
+mod sink;
+mod sink_receiver;
 mod surfaces;
 mod watch_until;
 #[cfg(unix)]
