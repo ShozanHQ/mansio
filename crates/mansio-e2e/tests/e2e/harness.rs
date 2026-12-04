@@ -32,7 +32,7 @@ use iggy::prelude::{
 use mansio_core::api::{Claimed, EffectiveSettings, Polled, Published};
 use mansio_core::{
     Broker, BrokerError, BrokerUser, BrokerUserInfo, Caller, Credential, Envelope, EventId, Grant,
-    MemoryBroker, Minted, Stored, SystemLog, SystemRecord, TenantId, Timestamp, Topic,
+    MemoryBroker, Minted, Sink, Stored, SystemLog, SystemRecord, TenantId, Timestamp, Topic,
 };
 use mansio_server::{
     Auth, CredentialSettings, FileSink, Limits, Server, StreamSettings, WebhookSettings,
@@ -255,6 +255,13 @@ impl Broker for Yielding {
     }
 }
 
+/// What an in-process server records in: a file sink of its own, or the sink
+/// a test gave it.
+enum LocalSink<'a> {
+    File(&'a Path),
+    Given(&'a Arc<dyn Sink>),
+}
+
 /// A server running in this process. It stops when dropped.
 struct LocalServer {
     base: String,
@@ -267,7 +274,7 @@ impl LocalServer {
     async fn start(
         broker: &Arc<MemoryBroker>,
         read: &Arc<AtomicU64>,
-        sink: &Path,
+        sink: LocalSink<'_>,
         snapshots: &Path,
         settings: LocalSettings,
     ) -> anyhow::Result<Self> {
@@ -277,9 +284,13 @@ impl LocalServer {
             SecretString::from(LOCAL_TOKEN.to_owned()),
             PRINCIPAL.parse()?,
         );
+        let sink: Arc<dyn Sink> = match sink {
+            LocalSink::File(path) => Arc::new(FileSink::open(path, true).await?),
+            LocalSink::Given(sink) => Arc::clone(sink),
+        };
         let server = Server::new(Arc::new(Yielding(broker.clone(), read.clone())), auth)
             .with_snapshot_dir(snapshots)
-            .with_sink(Arc::new(FileSink::open(sink, true).await?))
+            .with_sink(sink)
             .with_limits(settings.limits)
             .with_work_settings(settings.work)?
             .with_credential_settings(settings.credentials)
@@ -333,6 +344,8 @@ pub struct Target {
     pub tenant: String,
     pub settings: EffectiveSettings,
     sink: Option<PathBuf>,
+    /// The sink a test gave the in-process server instead of a file.
+    given_sink: Option<Arc<dyn Sink>>,
     /// Where the in-process server keeps its snapshots.
     snapshots: Option<PathBuf>,
     /// How many messages the in-process server has read from its broker.
@@ -400,6 +413,7 @@ impl Target {
                 tenant,
                 settings: effective,
                 sink,
+                given_sink: None,
                 snapshots: None,
                 read: Arc::default(),
                 local: None,
@@ -409,11 +423,32 @@ impl Target {
             !live_only,
             "MANSIO_E2E_URL is not set: this test runs against a live server and Iggy"
         );
+        Self::local(tenant, settings, None).await
+    }
+
+    /// A server in this process that records in `sink`, whatever
+    /// `MANSIO_E2E_URL` says, and a tenant of its own on it: for the tests of
+    /// a sink. A restart keeps the sink.
+    pub async fn start_with_sink(sink: Arc<dyn Sink>) -> anyhow::Result<Self> {
+        let tenant = format!("e2e-{}", EventId::generate().to_string().replace('-', ""));
+        Self::local(tenant, LocalSettings::default(), Some(sink)).await
+    }
+
+    async fn local(
+        tenant: String,
+        settings: LocalSettings,
+        given_sink: Option<Arc<dyn Sink>>,
+    ) -> anyhow::Result<Self> {
+        let http = reqwest::Client::new();
         let sink = std::env::temp_dir().join(format!("mansio-{tenant}.jsonl"));
         let snapshots = std::env::temp_dir().join(format!("mansio-snapshots-{tenant}"));
         let broker = Arc::new(MemoryBroker::new());
         let read = Arc::new(AtomicU64::new(0));
-        let server = LocalServer::start(&broker, &read, &sink, &snapshots, settings).await?;
+        let chosen = match &given_sink {
+            Some(given) => LocalSink::Given(given),
+            None => LocalSink::File(&sink),
+        };
+        let server = LocalServer::start(&broker, &read, chosen, &snapshots, settings).await?;
         let effective = read_settings(&http, &server.base, LOCAL_TOKEN).await?;
         Ok(Self {
             base: server.base.clone(),
@@ -421,7 +456,8 @@ impl Target {
             http,
             tenant,
             settings: effective,
-            sink: Some(sink),
+            sink: given_sink.is_none().then_some(sink),
+            given_sink,
             snapshots: Some(snapshots),
             read,
             local: Some((broker, Some(server), settings)),
@@ -465,8 +501,14 @@ impl Target {
             let sink = std::env::temp_dir().join(format!("mansio-{}-peer.jsonl", self.tenant));
             let snapshots =
                 std::env::temp_dir().join(format!("mansio-snapshots-{}-peer", self.tenant));
-            let server =
-                LocalServer::start(broker, &self.read, &sink, &snapshots, *settings).await?;
+            let server = LocalServer::start(
+                broker,
+                &self.read,
+                LocalSink::File(&sink),
+                &snapshots,
+                *settings,
+            )
+            .await?;
             let settings_now = read_settings(&self.http, &server.base, LOCAL_TOKEN).await?;
             return Ok(Some(Self {
                 base: server.base.clone(),
@@ -475,6 +517,7 @@ impl Target {
                 tenant: self.tenant.clone(),
                 settings: settings_now,
                 sink: Some(sink),
+                given_sink: None,
                 snapshots: Some(snapshots),
                 read: self.read.clone(),
                 local: Some((broker.clone(), Some(server), *settings)),
@@ -505,6 +548,7 @@ impl Target {
             tenant: tenant.to_owned(),
             settings,
             sink: None,
+            given_sink: None,
             snapshots: None,
             read: Arc::default(),
             local: None,
@@ -522,20 +566,26 @@ impl Target {
             tenant: self.tenant.clone(),
             settings,
             sink: None,
+            given_sink: None,
             snapshots: None,
             read: Arc::default(),
             local: None,
         })
     }
 
-    /// Start a new in-process server on the broker and the sink file that
-    /// the last one used.
+    /// Start a new in-process server on the broker and the sink that the
+    /// last one used.
     pub async fn start_server(&mut self) -> anyhow::Result<()> {
-        let sink = self.sink.clone().context("no sink file")?;
+        let file = self.sink.clone();
         let snapshots = self.snapshots.clone().context("no snapshot directory")?;
+        let chosen = match (&self.given_sink, &file) {
+            (Some(given), _) => LocalSink::Given(given),
+            (None, Some(path)) => LocalSink::File(path),
+            (None, None) => bail!("no sink file"),
+        };
         let (broker, server, settings) = self.local.as_mut().context("the server is not local")?;
         ensure!(server.is_none(), "the server is running");
-        let started = LocalServer::start(broker, &self.read, &sink, &snapshots, *settings).await?;
+        let started = LocalServer::start(broker, &self.read, chosen, &snapshots, *settings).await?;
         self.base = started.base.clone();
         *server = Some(started);
         Ok(())

@@ -46,7 +46,14 @@ pub const TARGETS: &[Target] = &[
     ("record_snapshot", snapshot),
     ("record_work_fact", work_fact),
     ("record_alert_fact", alert_fact),
+    ("answer_sink", sink_answer),
 ];
+
+/// The body of a receiver's 200 answer to the HTTP sink.
+#[must_use]
+pub fn sink_answer(bytes: &[u8]) -> bool {
+    crate::http_sink::decode_answer(bytes).is_ok()
+}
 
 /// An envelope as stored and published: decoded, validated and written back.
 #[must_use]

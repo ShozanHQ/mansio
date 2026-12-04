@@ -11,7 +11,7 @@ use anyhow::Context;
 use mansio_core::{Broker, BrokerError, MemoryBroker, NoSink, Sink};
 use mansio_iggy::{IggyBroker, Provisioned, provision_admin};
 use mansio_server::{
-    Auth, Backend, FileSink, Server, Settings, development_defaults,
+    Auth, Backend, FileSink, HttpSink, Server, Settings, development_defaults,
     provision_development_defaults, retention_warning,
 };
 use tokio::net::TcpListener;
@@ -69,14 +69,24 @@ async fn serve() -> anyhow::Result<()> {
         }
         Backend::Memory => Arc::new(MemoryBroker::new()),
     };
-    let sink: Arc<dyn Sink> = match &settings.sink_path {
-        Some(path) => Arc::new(
-            FileSink::open(path, settings.sink_sync)
-                .await
-                .context("opening the sink file")?,
-        ),
-        None => Arc::new(NoSink),
-    };
+    let (sink, sink_kind, sink_at): (Arc<dyn Sink>, &str, String) =
+        match (&settings.http_sink, &settings.sink_path) {
+            (Some(http), _) => (
+                Arc::new(HttpSink::new(http).context("building the HTTP sink's client")?),
+                "http",
+                http.url.to_string(),
+            ),
+            (None, Some(path)) => (
+                Arc::new(
+                    FileSink::open(path, settings.sink_sync)
+                        .await
+                        .context("opening the sink file")?,
+                ),
+                "file",
+                path.display().to_string(),
+            ),
+            (None, None) => (Arc::new(NoSink), "none", String::new()),
+        };
 
     let listener = TcpListener::bind(settings.listen)
         .await
@@ -84,7 +94,8 @@ async fn serve() -> anyhow::Result<()> {
     info!(
         listen = %settings.listen,
         broker = broker_name,
-        sink = ?settings.sink_path,
+        sink = sink_kind,
+        sink_at = %sink_at,
         principal = %settings.token_principal,
         "mansio-server started"
     );

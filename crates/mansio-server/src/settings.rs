@@ -29,6 +29,17 @@ pub const DEFAULT_TOKEN_PRINCIPAL: &str = "service:mansio";
 pub const DEFAULT_SINK_PATH: &str = "mansio-sink.jsonl";
 /// Whether the file sink syncs each record to disk by default.
 pub const DEFAULT_SINK_SYNC: bool = true;
+/// Default time the HTTP sink gives one request, connect included, in
+/// milliseconds (`MANSIO_SINK_TIMEOUT_MILLIS`).
+pub const DEFAULT_SINK_TIMEOUT_MILLIS: u64 = 5000;
+/// The longest `MANSIO_SINK_TIMEOUT_MILLIS` may be.
+pub const MAX_SINK_TIMEOUT_MILLIS: u64 = 600_000;
+/// Default longest answer body the HTTP sink reads
+/// (`MANSIO_SINK_ANSWER_MAX_BYTES`).
+pub const DEFAULT_SINK_ANSWER_MAX_BYTES: usize = 4096;
+/// Whether the HTTP sink may send plain HTTP beyond loopback by default
+/// (`MANSIO_SINK_ALLOW_CLEARTEXT`).
+pub const DEFAULT_SINK_ALLOW_CLEARTEXT: bool = false;
 /// Whether `GET /metrics` is served and counted by default (`MANSIO_METRICS`).
 pub const DEFAULT_METRICS: bool = true;
 
@@ -568,6 +579,38 @@ pub fn provision_development_defaults(config: &ProvisionConfig) -> Vec<String> {
     warnings
 }
 
+/// The HTTP sink: where each envelope is recorded before it is published
+/// (docs/sink.md).
+#[derive(Debug, Clone)]
+pub struct HttpSinkSettings {
+    /// The receiver (`MANSIO_SINK_URL`): plain `http://`, with no user
+    /// information, to a loopback host unless cleartext is allowed.
+    pub url: reqwest::Url,
+    /// The file the token was read from (`MANSIO_SINK_TOKEN_FILE`).
+    pub token_file: PathBuf,
+    /// The bearer token, read once from the file, trailing whitespace removed.
+    pub token: SecretString,
+    /// The whole request, connect included (`MANSIO_SINK_TIMEOUT_MILLIS`).
+    pub timeout: Duration,
+    /// The longest answer body read (`MANSIO_SINK_ANSWER_MAX_BYTES`).
+    pub answer_max_bytes: usize,
+    /// Whether plain HTTP may go beyond loopback
+    /// (`MANSIO_SINK_ALLOW_CLEARTEXT`).
+    pub allow_cleartext: bool,
+}
+
+/// Whether a URL's host is loopback: an address in 127.0.0.0/8, `::1`, or
+/// `localhost`.
+fn is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 /// Everything the binary is configured with.
 #[derive(Debug)]
 pub struct Settings {
@@ -584,6 +627,9 @@ pub struct Settings {
     /// Whether the sink syncs each record to disk before the publish goes on
     /// (`MANSIO_SINK_SYNC`, default `true`). Turn it off for development only.
     pub sink_sync: bool,
+    /// The HTTP sink (`MANSIO_SINK_URL` and the settings beside it); when it
+    /// is set, `sink_path` is `None`.
+    pub http_sink: Option<HttpSinkSettings>,
     /// Whether `GET /metrics` is served and what it reports is counted
     /// (`MANSIO_METRICS`, default `true`).
     pub metrics: bool,
@@ -782,17 +828,30 @@ impl Settings {
             }
         };
 
+        let http_sink = Self::http_sink(&env)?;
+        let sink_path = match (env.raw("MANSIO_SINK_PATH"), &http_sink) {
+            (Some(path), _) if path.is_empty() => None,
+            (Some(_), Some(_)) => {
+                return Err(SettingsError::Invalid {
+                    name: "MANSIO_SINK_URL",
+                    reason: "is set together with MANSIO_SINK_PATH; one sink at a time, so set \
+                             MANSIO_SINK_PATH empty to use the HTTP sink"
+                        .to_owned(),
+                });
+            }
+            (None, Some(_)) => None,
+            (None, None) => Some(PathBuf::from(DEFAULT_SINK_PATH)),
+            (Some(path), None) => Some(PathBuf::from(path)),
+        };
+
         Ok(Self {
             listen: env.parse("MANSIO_LISTEN", DEFAULT_LISTEN)?,
             broker,
             token: env.required_secret("MANSIO_TOKEN")?,
             token_principal: env.parse("MANSIO_TOKEN_PRINCIPAL", DEFAULT_TOKEN_PRINCIPAL)?,
-            sink_path: match env.raw("MANSIO_SINK_PATH") {
-                None => Some(PathBuf::from(DEFAULT_SINK_PATH)),
-                Some(path) if path.is_empty() => None,
-                Some(path) => Some(PathBuf::from(path)),
-            },
+            sink_path,
             sink_sync: env.parse("MANSIO_SINK_SYNC", DEFAULT_SINK_SYNC)?,
+            http_sink,
             metrics: env.parse("MANSIO_METRICS", DEFAULT_METRICS)?,
             expect_peers,
             snapshot_dir: match env.raw("MANSIO_SNAPSHOT_DIR") {
@@ -806,6 +865,105 @@ impl Settings {
             stream,
             webhooks,
         })
+    }
+
+    /// The HTTP sink, if `MANSIO_SINK_URL` is set. The token file is read
+    /// here, once; an error names the file and never what it holds.
+    fn http_sink<F: Fn(&str) -> Option<String>>(
+        env: &Env<F>,
+    ) -> Result<Option<HttpSinkSettings>, SettingsError> {
+        let Some(text) = env.set("MANSIO_SINK_URL") else {
+            return Ok(None);
+        };
+        let invalid = |name: &'static str, reason: String| SettingsError::Invalid { name, reason };
+        let url: reqwest::Url = text
+            .parse()
+            .map_err(|e| invalid("MANSIO_SINK_URL", format!("is not a URL: {e}")))?;
+        match url.scheme() {
+            "http" => {}
+            "https" => {
+                return Err(invalid(
+                    "MANSIO_SINK_URL",
+                    "https is not supported in this version: TLS on the sink comes in a later \
+                     version, so use http:// to a loopback address"
+                        .to_owned(),
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    "MANSIO_SINK_URL",
+                    "must be an http:// URL".to_owned(),
+                ));
+            }
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(invalid("MANSIO_SINK_URL", "must name a host".to_owned()));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid(
+                "MANSIO_SINK_URL",
+                "must not carry user information; the token is read from \
+                 MANSIO_SINK_TOKEN_FILE"
+                    .to_owned(),
+            ));
+        }
+        let allow_cleartext: bool =
+            env.parse("MANSIO_SINK_ALLOW_CLEARTEXT", DEFAULT_SINK_ALLOW_CLEARTEXT)?;
+        if !allow_cleartext && !is_loopback(&url) {
+            return Err(invalid(
+                "MANSIO_SINK_URL",
+                "names a host that is not loopback (127.0.0.0/8, ::1 or localhost), and the \
+                 sink speaks plain HTTP; set MANSIO_SINK_ALLOW_CLEARTEXT=true only on a network \
+                 you trust"
+                    .to_owned(),
+            ));
+        }
+
+        let timeout_millis: u64 =
+            env.parse("MANSIO_SINK_TIMEOUT_MILLIS", DEFAULT_SINK_TIMEOUT_MILLIS)?;
+        if !(1..=MAX_SINK_TIMEOUT_MILLIS).contains(&timeout_millis) {
+            return Err(invalid(
+                "MANSIO_SINK_TIMEOUT_MILLIS",
+                format!("must be from 1 to {MAX_SINK_TIMEOUT_MILLIS}"),
+            ));
+        }
+        let answer_max_bytes: usize = env.parse(
+            "MANSIO_SINK_ANSWER_MAX_BYTES",
+            DEFAULT_SINK_ANSWER_MAX_BYTES,
+        )?;
+        if answer_max_bytes < 2 {
+            return Err(invalid(
+                "MANSIO_SINK_ANSWER_MAX_BYTES",
+                "must be at least 2".to_owned(),
+            ));
+        }
+
+        let token_file = PathBuf::from(env.set("MANSIO_SINK_TOKEN_FILE").ok_or(
+            SettingsError::Missing {
+                name: "MANSIO_SINK_TOKEN_FILE",
+            },
+        )?);
+        let content = std::fs::read_to_string(&token_file).map_err(|e| {
+            invalid(
+                "MANSIO_SINK_TOKEN_FILE",
+                format!("{} cannot be read: {e}", token_file.display()),
+            )
+        })?;
+        let token = content.trim_end_matches([' ', '\t', '\r', '\n']);
+        if token.is_empty() {
+            return Err(invalid(
+                "MANSIO_SINK_TOKEN_FILE",
+                format!("{} is empty", token_file.display()),
+            ));
+        }
+        Ok(Some(HttpSinkSettings {
+            url,
+            token: SecretString::from(token.to_owned()),
+            token_file,
+            timeout: Duration::from_millis(timeout_millis),
+            answer_max_bytes,
+            allow_cleartext,
+        }))
     }
 
     /// Read what `mansio-server provision-admin` needs from the process
@@ -1579,6 +1737,167 @@ mod tests {
             .unwrap_err();
             assert_eq!(error, SettingsError::Missing { name: missing });
         }
+    }
+
+    /// A token file with trailing whitespace, in a directory of its own.
+    fn token_file(content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mansio-sink-token-{}", rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn rand_suffix() -> String {
+        mansio_core::EventId::generate().to_string()
+    }
+
+    fn with_sink(extra: &[(&str, &str)]) -> Result<Settings, SettingsError> {
+        let file = token_file("sink-secret-value \t\r\n");
+        let file = file.to_str().unwrap().to_owned();
+        let mut pairs = vec![
+            ("MANSIO_TOKEN", "t"),
+            ("MANSIO_IGGY_PASSWORD", "p"),
+            ("MANSIO_SINK_TOKEN_FILE", file.as_str()),
+        ];
+        pairs.extend_from_slice(extra);
+        settings(&pairs)
+    }
+
+    fn refused_naming(result: Result<Settings, SettingsError>, name: &str) -> String {
+        let error = result.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(name), "{message}");
+        message
+    }
+
+    #[test]
+    fn the_http_sink_has_its_defaults_and_turns_the_file_sink_off() {
+        let settings = with_sink(&[("MANSIO_SINK_URL", "http://127.0.0.1:7171/v1/sink")]).unwrap();
+        let http = settings.http_sink.as_ref().unwrap();
+        assert_eq!(http.url.as_str(), "http://127.0.0.1:7171/v1/sink");
+        assert_eq!(http.token.expose_secret(), "sink-secret-value");
+        assert_eq!(http.timeout, Duration::from_millis(5000));
+        assert_eq!(http.answer_max_bytes, 4096);
+        assert!(!http.allow_cleartext);
+        assert_eq!(settings.sink_path, None);
+        assert!(!format!("{settings:?}").contains("sink-secret-value"));
+
+        let empty_path = with_sink(&[
+            ("MANSIO_SINK_URL", "http://127.0.0.1:7171/"),
+            ("MANSIO_SINK_PATH", ""),
+        ])
+        .unwrap();
+        assert_eq!(empty_path.sink_path, None);
+        assert!(empty_path.http_sink.is_some());
+
+        let none = settings_without_sink();
+        assert!(none.http_sink.is_none());
+        assert_eq!(none.sink_path, Some(PathBuf::from(DEFAULT_SINK_PATH)));
+    }
+
+    fn settings_without_sink() -> Settings {
+        settings(&[("MANSIO_TOKEN", "t"), ("MANSIO_IGGY_PASSWORD", "p")]).unwrap()
+    }
+
+    #[test]
+    fn the_sink_url_with_a_sink_path_is_refused_naming_both() {
+        let message = refused_naming(
+            with_sink(&[
+                ("MANSIO_SINK_URL", "http://127.0.0.1:7171/"),
+                ("MANSIO_SINK_PATH", "/data/sink.jsonl"),
+            ]),
+            "MANSIO_SINK_URL",
+        );
+        assert!(message.contains("MANSIO_SINK_PATH"), "{message}");
+    }
+
+    #[test]
+    fn the_sink_url_must_be_plain_http_to_loopback_without_user_information() {
+        let https = refused_naming(
+            with_sink(&[("MANSIO_SINK_URL", "https://127.0.0.1:7171/")]),
+            "MANSIO_SINK_URL",
+        );
+        assert!(https.contains("TLS"), "{https}");
+        let user = refused_naming(
+            with_sink(&[("MANSIO_SINK_URL", "http://me:pw@127.0.0.1:7171/")]),
+            "MANSIO_SINK_URL",
+        );
+        assert!(!user.contains("pw"), "{user}");
+        for url in ["http://10.0.0.5:7171/", "http://example.com/"] {
+            refused_naming(with_sink(&[("MANSIO_SINK_URL", url)]), "MANSIO_SINK_URL");
+        }
+        let allowed = with_sink(&[
+            ("MANSIO_SINK_URL", "http://example.com/"),
+            ("MANSIO_SINK_ALLOW_CLEARTEXT", "true"),
+        ])
+        .unwrap();
+        assert!(allowed.http_sink.unwrap().allow_cleartext);
+        for url in [
+            "http://127.0.0.1:7171/v1/sink",
+            "http://[::1]:7171/",
+            "http://localhost:7171/",
+        ] {
+            let accepted = with_sink(&[("MANSIO_SINK_URL", url)]).unwrap();
+            assert_eq!(accepted.http_sink.unwrap().url.as_str(), url);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_empty_token_file_is_refused_naming_the_file() {
+        let base = [
+            ("MANSIO_TOKEN", "t"),
+            ("MANSIO_IGGY_PASSWORD", "p"),
+            ("MANSIO_SINK_URL", "http://127.0.0.1:7171/"),
+        ];
+        assert_eq!(
+            settings(&base).unwrap_err(),
+            SettingsError::Missing {
+                name: "MANSIO_SINK_TOKEN_FILE"
+            }
+        );
+        let gone = std::env::temp_dir().join(format!("mansio-no-token-{}", rand_suffix()));
+        let gone = gone.to_str().unwrap().to_owned();
+        let mut pairs = base.to_vec();
+        pairs.push(("MANSIO_SINK_TOKEN_FILE", gone.as_str()));
+        let message = refused_naming(settings(&pairs), "MANSIO_SINK_TOKEN_FILE");
+        assert!(message.contains(&gone), "{message}");
+
+        let empty = token_file(" \r\n\t\n");
+        let empty = empty.to_str().unwrap().to_owned();
+        let mut pairs = base.to_vec();
+        pairs.push(("MANSIO_SINK_TOKEN_FILE", empty.as_str()));
+        let message = refused_naming(settings(&pairs), "MANSIO_SINK_TOKEN_FILE");
+        assert!(message.contains(&empty), "{message}");
+    }
+
+    #[test]
+    fn the_sink_timeout_and_answer_limit_are_bounded() {
+        for millis in ["0", "600001"] {
+            refused_naming(
+                with_sink(&[
+                    ("MANSIO_SINK_URL", "http://127.0.0.1:7171/"),
+                    ("MANSIO_SINK_TIMEOUT_MILLIS", millis),
+                ]),
+                "MANSIO_SINK_TIMEOUT_MILLIS",
+            );
+        }
+        let longest = with_sink(&[
+            ("MANSIO_SINK_URL", "http://127.0.0.1:7171/"),
+            ("MANSIO_SINK_TIMEOUT_MILLIS", "600000"),
+        ])
+        .unwrap();
+        assert_eq!(
+            longest.http_sink.unwrap().timeout,
+            Duration::from_millis(600_000)
+        );
+        refused_naming(
+            with_sink(&[
+                ("MANSIO_SINK_URL", "http://127.0.0.1:7171/"),
+                ("MANSIO_SINK_ANSWER_MAX_BYTES", "1"),
+            ]),
+            "MANSIO_SINK_ANSWER_MAX_BYTES",
+        );
     }
 
     #[test]

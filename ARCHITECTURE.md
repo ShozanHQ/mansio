@@ -130,7 +130,7 @@ Published to `alerts` (`alerts_publish`, or the generic route to `alerts`). The 
 
 ## Sink
 
-`Sink::record(&Envelope) -> Result<Option<Record>>` is called before every durable publish mansio makes, in order. A host returns the record it appended (id and hashes), which is set on the envelope before it is published, so subscribers can verify it against the host's log. The standalone binary uses a JSON Lines file sink (`MANSIO_SINK_PATH`) and returns no record. A record a producer put on the envelope is kept when the sink returns none and replaced when it returns one.
+`Sink::record(&Envelope) -> Result<Option<Record>>` is called before every durable publish mansio makes, in order. A host returns the record it appended (id and hashes), which is set on the envelope before it is published, so subscribers can verify it against the host's log. The standalone binary uses a JSON Lines file sink (`MANSIO_SINK_PATH`), which returns no record, or, with `MANSIO_SINK_URL` set, the HTTP sink (`HttpSink`), which POSTs each envelope to a receiver outside the process and sets the record it answers; [docs/sink.md](docs/sink.md) is its protocol. The HTTP sink makes one attempt per record, since the tenant's lock is held while it waits; a retry is the caller's or the engine's next tick. A record a producer put on the envelope is kept when the sink returns none and replaced when it returns one.
 
 Record and publish happen under one async lock per tenant, so the sink sees a tenant's messages in the order its topics hold them, whichever route they took. A failed publish after a record leaves the record in the sink with nothing on the topic.
 
