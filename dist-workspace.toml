@@ -6,11 +6,12 @@ members = ["cargo:."]
 [dist]
 cargo-dist-version = "0.30.0"
 ci = []
+# None from dist: the installer is install.sh at the repository root, which
+# release.yml attaches to each release.
 installers = []
 targets = [
   "aarch64-apple-darwin",
   "x86_64-apple-darwin",
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
-  "x86_64-pc-windows-msvc",
 ]

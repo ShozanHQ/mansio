@@ -25,6 +25,7 @@ page.
 
 What shipped each week, with steps you can run on your own machine without
 Docker, is in [`docs/demos/`](docs/demos/). CI runs the newest one.
+To install the command line and run a first worker, see [docs/quickstart.md](docs/quickstart.md); CI runs it too.
 
 ## The contract
 
@@ -147,19 +148,25 @@ No release is published yet. Until one is, build from a clone:
 `cargo install --path crates/mansio --locked` for the command line, and
 `docker compose up --build --wait` (see [Run it](#run-it)) for the server.
 
-Once 0.1.0 is published:
+Once 0.1.0 is published, on macOS or Linux:
+
+```sh
+curl -fsSL https://github.com/ShozanHQ/mansio/releases/latest/download/install.sh | sh
+```
+
+The script picks the archive for the machine (macOS on Apple silicon or
+Intel, or Linux on x86-64 or arm64), checks it against its `.sha256`, and puts
+`mansio` in `~/.local/bin`. Its three settings are in [the install.sh
+settings](#installsh).
 
 Each release, `vX.Y.Z`, is on the
-[releases page](https://github.com/ShozanHQ/mansio/releases).
-
-The `mansio` command line, as an archive for macOS (Apple silicon and Intel),
-Linux (x86-64 and arm64) and Windows (x86-64), each with its `.sha256`:
+[releases page](https://github.com/ShozanHQ/mansio/releases): the `mansio`
+archives, each with its `.sha256`, and `install.sh`. To take an archive
+yourself:
 
 ```sh
 gh release download v0.1.0 --repo ShozanHQ/mansio --pattern 'mansio-aarch64-apple-darwin.tar.xz*'
 ```
-
-Or from crates.io, once it is published there: `cargo install mansio --locked`.
 
 The server, as a multi-arch (linux/amd64 and linux/arm64) image:
 
@@ -167,8 +174,10 @@ The server, as a multi-arch (linux/amd64 and linux/arm64) image:
 docker pull ghcr.io/shozanhq/mansio-server:0.1.0
 ```
 
-The libraries, `mansio-core`, `mansio-iggy` and `mansio-server`, are on
-[crates.io](https://crates.io/crates/mansio-core).
+There is no Windows build, and no crate is published to crates.io: build from
+a clone for either.
+
+From nothing to a first worker: [docs/quickstart.md](docs/quickstart.md).
 
 ## Verify a release
 
@@ -177,6 +186,8 @@ everything a release publishes was built by this repository's release workflow,
 and you can check that before you run it. You need the
 [GitHub CLI](https://cli.github.com) for the first two checks and
 [cosign](https://docs.sigstore.dev/cosign/installation/) for the others.
+
+`install.sh` is not attested: it is the file at the signed tag, and in a clone `git show vX.Y.Z:install.sh` prints it for you to compare.
 
 An archive (the attestation covers the archive, which holds the binary) has a build provenance attestation:
 
@@ -1372,6 +1383,16 @@ topics it creates, and leaves Iggy's own settings at its defaults.
 | `MANSIO_IGGY_USERNAME`, `MANSIO_IGGY_PASSWORD` | `mansio`, `mansio-dev-admin` | The Iggy user mansio-server acts as, read by `compose.yaml` for `iggy-admin` and mansio-server. Development defaults. |
 | `IGGY_PORT` | `8090` | The port on `127.0.0.1` that `compose.yaml` publishes Iggy's TCP port on. |
 
+### install.sh
+
+Read by `install.sh` (see [Install](#install)).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MANSIO_VERSION` | the latest release | The release to install, such as `0.1.0` (a leading `v` is accepted). |
+| `MANSIO_INSTALL_DIR` | `$HOME/.local/bin` | Where `mansio` goes. |
+| `MANSIO_DOWNLOAD_URL` | `https://github.com/ShozanHQ/mansio/releases/latest/download`, or `.../releases/download/v<version>` with `MANSIO_VERSION` | Where the archives and their `.sha256` files are. Wins over `MANSIO_VERSION`. |
+
 ### The offline test
 
 Read by `tests/offline/run.sh` and `tests/offline/consumer.sh` (see [The
@@ -1482,50 +1503,58 @@ pinned release. It reports and never blocks.
 
 ### Releases
 
-`.github/workflows/release.yml` runs on every push to `main`.
-[release-plz](https://release-plz.dev) keeps a release pull request open with the
-version bumps and the `CHANGELOG.md` (configured in `release-plz.toml`). Merging
-it starts the jobs in the `release` environment, which the owner approves three
-times: for `publish`, for `tag`, then for `binaries` and `image`, which start
-after them. Before the first approval, `before` runs the state models on the
-release commit, and a failure there stops the release. Its summary links the
-demos that cover the release and names the pull requests in none: read it
-before approving `publish`. Only `tag` holds the tag signing key, and it
-compiles nothing.
-Only the merge of release-plz's own pull request (head branch `release-plz-*`,
-opened by `github-actions[bot]`) starts them; a pull request titled
-"chore: release" by anyone else does not. The jobs
-publish the crates to crates.io by trusted publishing (the run's OIDC
-identity, no stored token), create the signed `vX.Y.Z` tag, build the `mansio`
-archives with [cargo-dist](https://github.com/axodotdev/cargo-dist)
+`.github/workflows/release.yml` runs on every push to `main`. Its first job,
+`lookup`, asks GitHub whether the pushed commit is the merge of
+[release-plz](https://release-plz.dev)'s own pull request (head branch
+`release-plz-*`, opened by `github-actions[bot]`), whatever the merge made of
+its title, and writes the answer in the run summary. A pull request titled
+"chore: release" by anyone else is not a release.
+
+When it is not, `release-pr` opens or updates the release pull request
+(configured in `release-plz.toml`). The version comes from the `vX.Y.Z` tags,
+not from crates.io, and release-plz puts the version's heading in
+`CHANGELOG.md` over the hand-written notes under "Unreleased", which become
+that version's notes.
+
+When it is, the jobs in the `release` environment start, which the owner
+approves twice: for `tag`, then for `binaries` and `image`, which start after
+it. Before the first approval, `prepare` checks that `CHANGELOG.md` has notes
+under the version, and `before` runs the state models on the release commit; a
+failure in either stops the release. The summary of `before` links the demos
+that cover the release and names the pull requests in none: read it before
+approving `tag`. Only `tag` holds the tag signing key, and it compiles
+nothing. The jobs create the signed `vX.Y.Z` tag, build the `mansio` archives
+with [cargo-dist](https://github.com/axodotdev/cargo-dist)
 (`dist-workspace.toml`), push the image, attest, sign and verify each of them,
-and create the GitHub release. The release builds start from a cold cache.
+and create the GitHub release with the version's notes from `CHANGELOG.md`.
+The release builds start from a cold cache.
+
+A release holds the `mansio` archives for macOS on Apple silicon and Intel and
+for Linux on x86-64 and arm64, each with its `.sha256`; `install.sh`; the
+`ghcr.io/shozanhq/mansio-server` image; and the server's SBOM. It holds no
+crate on crates.io, no Windows build, and no server binary in the archives.
 
 The first release needs a one-time setup by the owner, which is still pending:
 
-1. Make an SSH signing key. Put the private key in the `release` environment as
+1. Let GitHub Actions create pull requests (the repository's Actions
+   settings). Until then `release-pr` fails with 403 when it opens the release
+   pull request, and each run leaves a `release-plz-*` branch: delete them.
+2. Make an SSH signing key. Put the private key in the `release` environment as
    the secret `TAG_SIGNING_KEY`, and commit the public half as
    `.github/release-signers` (`release@users.noreply.github.com ssh-ed25519 ...`).
-   Without the file the `version` job fails before anything is published;
-   without the secret `tag` fails after the crates are published, and the
+   Without the file the `version` job fails before anything is built;
+   without the secret `tag` fails, and the
    release has no tag, archives, image or GitHub release.
-2. Give the `release` environment required reviewers.
-3. While the first release pull request (which carries 0.1.0) is open, publish
-   0.1.0 of each crate by hand from its branch, since a crate that does not
-   exist yet cannot have a trusted publisher. Then set each crate's trusted
-   publisher to this repository, the workflow `release.yml` and the environment
-   `release`.
-4. Merge the release pull request. `release-plz release` finds 0.1.0 already
-   published and skips it, and the workflow tags `v0.1.0`, builds the archives
-   and the image, and creates the release. The examples above use that version.
+3. Give the `release` environment required reviewers.
+4. Merge the release pull request (which carries 0.1.0) and approve its jobs.
+   The workflow tags `v0.1.0`, builds the archives and the image, and creates
+   the release. The examples above use that version.
 5. After the first image push, make the `mansio-server` package public (GitHub,
    the organisation's packages, package settings). A new ghcr.io package is
    private by default, and until it is public `docker pull` and every image
    check in "Verify a release" fail for anyone but the owner.
 
-Until 0.1.0 is on crates.io the `semver`
-check of `ci.yml` is skipped; after it, it compares the library crates with the
-last release on every pull request.
+While no crate is on crates.io, the `semver` check of `ci.yml` is skipped.
 
 ## Contributing and security
 

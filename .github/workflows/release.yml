@@ -1,31 +1,35 @@
 name: release
 
-# Two paths on every push to main.
+# On every push to main, `lookup` asks GitHub whether the pushed commit is the
+# merge of release-plz's own pull request, whatever the merge made of its
+# title, and writes the answer in the run summary. Then one of two paths:
 #
-#   release-pr   release-plz opens or updates the release pull request: the
-#                version bumps and the CHANGELOG.
-#   the rest     when the pushed commit is the merge of that pull request, the
-#                jobs in the `release` environment publish the crates, tag the
-#                commit, build the archives and the image, and attest them. The
-#                environment waits for the owner's approval three times: for
-#                `publish`, for `tag`, then for `binaries` and `image`, which
-#                start after them. Before the first approval, `before` runs
-#                the state models on the release commit and names, in the run
-#                summary, the demos that show the release.
+#   release-pr   it is not: release-plz opens or updates the release pull
+#                request, with the versions taken from the `v*` tags and the
+#                changelog's version heading.
+#   the rest     it is: `prepare` (version) reads the version and checks its
+#                notes in CHANGELOG.md, and `before` runs the state models and
+#                names, in the run summary, the demos that show the release.
+#                Then the jobs in the `release` environment tag the commit,
+#                build the archives and the image, attest them, and create the
+#                release with the changelog's notes and install.sh. The
+#                environment waits for the owner's approval twice: for `tag`,
+#                then for `binaries` and `image`, which start after it.
 #
-# One-time setup, outside the repository, pending until the first release (the
-# README, "Releases", gives the order):
-#   - crates.io: each published crate has this repository, workflow
-#     `release.yml` and environment `release` as a trusted publisher. The first
-#     publish of a new crate cannot use one, so 0.1.0 of each crate is
-#     published by hand once, and the trusted publisher added after.
+# No crate is published to crates.io.
+#
+# One-time setup by the owner, outside the repository, pending until the first
+# release (the README, "Releases", gives the order):
+#   - let GitHub Actions create pull requests (the repository's Actions
+#     settings); until then `release-pr` fails with 403 when it opens the pull
+#     request, and leaves a `release-plz-*` branch to delete.
 #   - the `release` environment has required reviewers, and a secret
 #     `TAG_SIGNING_KEY`: an SSH private key that signs the release tag. Its
 #     public half is committed as `.github/release-signers`, in the
 #     allowed-signers format (`release@users.noreply.github.com ssh-ed25519 ...`).
 #     The owner makes the key and commits the file; `version` fails before
-#     anything is published while the file is missing, and `tag` fails without
-#     the secret, after the crates are published.
+#     anything is built while the file is missing, and `tag` fails without
+#     the secret.
 #   - the `mansio-server` package on ghcr.io is made public after the first
 #     image push, or nobody else can pull or verify the image.
 #
@@ -54,9 +58,44 @@ env:
   CYCLONEDX_VERSION: "0.5.7"
 
 jobs:
+  # Whether the pushed commit is the merge of release-plz's own pull request,
+  # asked of GitHub. The title is not read: any contributor can title a pull
+  # request "chore: release", and a merge commit ("Merge pull request #N from
+  # ...") does not carry it. A failing call fails the job, so the run never
+  # goes on as if there were no release.
+  lookup:
+    name: release lookup
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.lookup.outputs.release }}
+    steps:
+      # The merged pull request must be release-plz's own: head branch
+      # `release-plz-*`, opened by github-actions[bot]. The commit message,
+      # "chore: release" or not, is ignored.
+      - name: The commit is the merge of release-plz's pull request
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          prs="$(gh api "repos/$GH_REPO/commits/$SHA/pulls")"
+          n="$(jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release-plz-")) and .user.login == "github-actions[bot]")] | length' <<<"$prs")"
+          if [ "$n" -ge 1 ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "This commit is the merge of a release pull request: the release jobs run." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "This commit is not the merge of a release pull request: the release pull request is opened or updated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   release-pr:
     name: release pull request
-    if: "!startsWith(github.event.head_commit.message, 'chore: release')"
+    needs: lookup
+    if: needs.lookup.outputs.release != 'true'
     runs-on: ubuntu-24.04
     # A newer push replaces a pending run: the release pull request is rebuilt
     # from the newest main anyway. The release jobs have groups of their own.
@@ -78,7 +117,7 @@ jobs:
       # release-plz commits the bumps with git and pushes its branch to
       # origin; the checkout keeps no credentials, so git gets an identity and
       # the token here, as the `tag` job does. The pull request's author is
-      # the token's, github-actions[bot], which `prepare` checks.
+      # the token's, github-actions[bot], which `lookup` checks.
       # The CLI does not read GITHUB_TOKEN from the environment; it takes the
       # token as --git-token for the API calls, as release-plz's own action
       # passes it.
@@ -91,37 +130,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
-  # The commit is the merge of the release pull request, whose title starts
-  # with "chore: release" (pr_name in release-plz.toml).
+  # The commit is the merge of release-plz's own pull request, as `lookup`
+  # found by asking GitHub.
   prepare:
     name: version
-    if: "startsWith(github.event.head_commit.message, 'chore: release')"
+    needs: lookup
+    if: needs.lookup.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      # A title is not enough: any contributor can title a pull request
-      # "chore: release". The merged pull request must be release-plz's own.
-      - name: The commit is the merge of release-plz's pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-        run: |
-          prs="$(gh api "repos/$GH_REPO/commits/$SHA/pulls")"
-          n="$(jq '[.[] | select(.merged_at != null and (.head.ref | startswith("release-plz-")) and .user.login == "github-actions[bot]")] | length' <<<"$prs")"
-          [ "$n" -ge 1 ] || { echo "::error::$SHA is not the merge of a release-plz pull request"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Nothing is published while the tag's trust anchor is missing: `tag`
-      # would fail after the crates were on crates.io.
+      # Nothing is built while the tag's trust anchor is missing.
       - name: The tag's trust anchor is committed
         run: '[ -s .github/release-signers ] || { echo "::error::.github/release-signers is missing or empty; the one-time setup is not done"; exit 1; }'
-      # Checked once, on Linux, before anything is published. The pattern
+      # Checked once, on Linux, before anything is built. The pattern
       # stops at the closing quote, so line endings do not matter.
       - name: dist-workspace.toml names the cargo-dist version this workflow installs
         run: |
@@ -136,11 +163,19 @@ jobs:
             | jq -r '.packages[] | select(.name == "mansio") | .version')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected version '$version'"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # The release's notes are the lines under the version's heading, up to
+      # the next heading of the same level; `github-release` takes the same.
+      - name: CHANGELOG.md has notes for the version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || { echo "::error::CHANGELOG.md has no notes under ## [$VERSION]"; exit 1; }
 
   # The release does not wait for CI's run on this commit, so the state models
   # are checked here: they hold and their charts are current. The summary then
   # names the demos in docs/demos/ that show the release, as diffmap links, and
-  # the pull requests in none, for the owner to read before approving `publish`.
+  # the pull requests in none, for the owner to read before approving `tag`.
   before:
     name: before the release
     needs: prepare
@@ -164,68 +199,13 @@ jobs:
       - name: Name the walkthroughs that cover the release
         run: bash .github/scripts/release-walkthroughs.sh >> "$GITHUB_STEP_SUMMARY"
 
-  # Publishes the crates with a token that crates.io exchanges for this run's
-  # OIDC identity (trusted publishing): no token is stored. It compiles the
-  # crates and their dependencies, so it holds no repository write access and
-  # no signing key; the `tag` job holds the key and compiles nothing.
-  publish:
-    name: publish crates
-    needs: [prepare, before]
-    runs-on: ubuntu-24.04
-    environment: release
-    # Keyed by the commit, so a later push cannot replace a pending release.
-    concurrency:
-      group: release-publish-${{ github.sha }}
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install the toolchain pinned in rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Exchange the OIDC identity of this run for a crates.io token
-        id: crates
-        run: |
-          jwt="$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=crates.io" | jq -r .value)"
-          echo "::add-mask::$jwt"
-          token="$(curl -sSf -X POST -H 'Content-Type: application/json' \
-            -H 'User-Agent: mansio-release (https://github.com/ShozanHQ/mansio)' \
-            -d "$(jq -cn --arg jwt "$jwt" '{jwt: $jwt}')" \
-            https://crates.io/api/v1/trusted_publishing/tokens | jq -r .token)"
-          [ -n "$token" ] && [ "$token" != null ] || { echo "::error::crates.io gave no token"; exit 1; }
-          echo "::add-mask::$token"
-          echo "token=$token" >> "$GITHUB_OUTPUT"
-      - name: Install release-plz, checked against its pinned checksum
-        uses: ./.github/actions/release-plz
-      # release-plz neither tags nor makes a release (release-plz.toml). It
-      # gets the read-only token anyway, as its own action passes it, in case
-      # it asks GitHub about the merged release pull request.
-      - name: Publish the crates
-        run: release-plz release --git-token "$GITHUB_TOKEN"
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: The token has done its work
-        if: always() && steps.crates.outputs.token != ''
-        env:
-          CRATES_TOKEN: ${{ steps.crates.outputs.token }}
-        run: |
-          curl -sS -X DELETE -H "Authorization: Bearer $CRATES_TOKEN" \
-            -H 'User-Agent: mansio-release (https://github.com/ShozanHQ/mansio)' \
-            https://crates.io/api/v1/trusted_publishing/tokens || true
-
   # Tags the commit with an annotated tag signed with the environment's SSH
   # key, and checks the signature with git against `.github/release-signers`.
   # A fresh checkout, nothing compiled and no third-party code run, so the key
   # is never in the same job as a build script.
   tag:
     name: signed tag
-    needs: [prepare, publish]
+    needs: [prepare, before]
     runs-on: ubuntu-24.04
     environment: release
     concurrency:
@@ -277,7 +257,7 @@ jobs:
 
   binaries:
     name: mansio ${{ matrix.target }}
-    needs: [prepare, publish, tag]
+    needs: [prepare, tag]
     runs-on: ${{ matrix.os }}
     environment: release
     concurrency:
@@ -302,7 +282,6 @@ jobs:
           - { target: x86_64-apple-darwin, os: macos-15-intel, archive: tar.xz }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, archive: tar.xz }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, archive: tar.xz }
-          - { target: x86_64-pc-windows-msvc, os: windows-2025, archive: zip }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -337,7 +316,7 @@ jobs:
 
   image:
     name: mansio-server image
-    needs: [prepare, publish, tag]
+    needs: [prepare, tag]
     runs-on: ubuntu-24.04
     environment: release
     concurrency:
@@ -427,10 +406,12 @@ jobs:
           if-no-files-found: error
 
   # The release is made when everything before it passed, so a failed build
-  # leaves a tag and published crates but no release to install from.
+  # leaves a tag but no release to install from. Its notes are the lines under
+  # the version's heading in CHANGELOG.md, and install.sh goes on it beside
+  # the archives.
   github-release:
     name: GitHub release
-    needs: [prepare, publish, tag, binaries, image]
+    needs: [prepare, tag, binaries, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -440,8 +421,17 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.prepare.outputs.version }}
     steps:
+      # First: the checkout empties the workspace, so a download made before
+      # it would be lost.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Download the archives and the SBOM
         run: gh run download "$GITHUB_RUN_ID" --pattern 'dist-*' --dir dist
+      - name: Take the version's notes from CHANGELOG.md
+        run: |
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md has no notes under ## [$VERSION]"; exit 1; }
       - name: Create the release on the signed tag
         run: |
-          gh release create "v$VERSION" dist/*/* --verify-tag --title "v$VERSION" --generate-notes
+          gh release create "v$VERSION" dist/*/* install.sh --verify-tag --title "v$VERSION" --notes-file notes.md
