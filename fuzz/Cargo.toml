@@ -151,3 +151,10 @@ path = "fuzz_targets/record_alert_fact.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "answer_sink"
+path = "fuzz_targets/answer_sink.rs"
+test = false
+doc = false
+bench = false
