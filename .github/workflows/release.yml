@@ -33,8 +33,10 @@ name: release
 #   - the `mansio-server` package on ghcr.io is made public after the first
 #     image push, or nobody else can pull or verify the image.
 #
-# The release pull request is opened with the workflow's token, so GitHub does
-# not start the checks on it: close and reopen it to run them.
+# The release pull request is opened with the workflow's token, so GitHub holds
+# its `pull_request` runs for approval. `release-pr` starts `ci.yml` and
+# `hygiene.yml` on the release branch with `workflow_dispatch` instead, and
+# their jobs report the required checks on the pull request's head commit.
 
 on:
   push:
@@ -105,6 +107,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # To start ci.yml and hygiene.yml on the release branch.
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,14 +125,32 @@ jobs:
       # The CLI does not read GITHUB_TOKEN from the environment; it takes the
       # token as --git-token for the API calls, as release-plz's own action
       # passes it.
+      # Its JSON output names the pull request it opened or updated; `prs` is
+      # empty when there was nothing to release.
       - name: Open or update the release pull request
+        id: release_pr
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote set-url origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          release-plz release-pr --git-token "$GITHUB_TOKEN"
+          release-plz release-pr --git-token "$GITHUB_TOKEN" --output json > "$RUNNER_TEMP/release-pr.json"
+          branch="$(jq -r '.prs[0].head_branch // empty' "$RUNNER_TEMP/release-pr.json")"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      # GitHub holds the pull_request runs of a pull request opened with this
+      # token; runs started with workflow_dispatch are not held, and report
+      # their jobs as checks on the branch's head commit.
+      - name: Start the required checks on the release branch
+        if: steps.release_pr.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ steps.release_pr.outputs.branch }}
+        run: |
+          gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run hygiene.yml --ref "$BRANCH"
+          echo "Started ci.yml and hygiene.yml on the release branch \`$BRANCH\`." >> "$GITHUB_STEP_SUMMARY"
 
   # The commit is the merge of release-plz's own pull request, as `lookup`
   # found by asking GitHub.
