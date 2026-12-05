@@ -4,7 +4,7 @@ All notable changes to mansio are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
-
+## [0.1.0] - 2026-12-05
 ### Added
 
 - The how-to [run Codex as a worker](docs/how-to/run-codex-as-a-worker.md): `work run` starts a wrapper that runs `codex exec` on each item and publishes the result under Codex's own credential, with every durable publish recorded at a sink receiver, checked in CI with a stand-in for Codex.
