@@ -4,13 +4,15 @@ name: hygiene
 # title becomes the body of the merge commit on main, so the check of them runs
 # when a pull request is edited as well. That is why hygiene is not in ci.yml:
 # every run of that one builds and restarts the whole stack, and an edit must
-# not start one. The job is named hygiene, which the ruleset requires.
+# not start one. The job is named hygiene, which the ruleset requires. The
+# release workflow starts it on the release branch with workflow_dispatch.
 
 on:
   push:
     branches: [main]
   pull_request:
     types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,6 +25,10 @@ jobs:
   hygiene:
     name: hygiene
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # To find the pull request of the dispatched branch.
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,26 +45,24 @@ jobs:
       # pieces, so it does not match itself.
       - name: Nothing in the tree carries an internal ticket id or a tracker link
         run: bash .github/scripts/names.sh tree
-      - name: Nor does a commit message or tree, or the title or body of the pull request
+      # The same check on both events, since a dispatched run reports the same
+      # required check on the pull request's head commit: on pull_request the
+      # pull request comes from the event, on workflow_dispatch from the one
+      # open pull request whose head is the dispatched branch. The title and
+      # the body are text of anyone who can open a pull request: they go
+      # through a file and are never part of a script.
+      - name: The pull request, from the event
         if: github.event_name == 'pull_request'
-        # The title and the body are text of anyone who can open a pull request.
-        # They reach the script through the environment and are never part of it.
+        run: bash .github/scripts/names-pr.sh event "$RUNNER_TEMP/pull-request.json"
+      - name: The open pull request of the dispatched branch
+        if: github.event_name == 'workflow_dispatch'
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          TITLE: ${{ github.event.pull_request.title }}
-          BODY: ${{ github.event.pull_request.body }}
-        run: |
-          failed=0
-          printf '%s\n' "$TITLE" | bash .github/scripts/names.sh text "the pull request title" || failed=1
-          printf '%s\n' "$BODY" | bash .github/scripts/names.sh text "the pull request body" || failed=1
-          commits=$(git rev-list "$BASE..$HEAD")
-          for commit in $commits; do
-            git log -1 --format=%B "$commit" | bash .github/scripts/names.sh text "commit $commit" || failed=1
-            # The tree of each commit, since merges keep every commit in main.
-            bash .github/scripts/names.sh tree "$commit" || failed=1
-          done
-          exit "$failed"
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/names-pr.sh lookup "$RUNNER_TEMP/pull-request.json"
+      - name: Nor does a commit message or tree, or the title or body of the pull request
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        run: bash .github/scripts/names-pr.sh check "$RUNNER_TEMP/pull-request.json"
       - name: Every crate is Apache-2.0
         run: |
           metadata=$(cargo metadata --format-version 1 --no-deps --locked)
