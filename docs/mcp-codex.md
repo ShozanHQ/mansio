@@ -2,6 +2,8 @@
 
 `mansio mcp` is an MCP server on stdio. Codex runs it from the
 `[mcp_servers.mansio]` table of its configuration, `~/.codex/config.toml`.
+To run Codex headless as a worker instead, rather than with mansio's tools, see
+[run Codex as a worker](how-to/run-codex-as-a-worker.md).
 
 ## Configure
 
