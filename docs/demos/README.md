@@ -19,8 +19,14 @@ which links prose to code.
   changed the file, such as the last one (`git log -1 --format=%h -- <path>`);
   the viewer shows the file as of that commit and refuses any other commit.
 - A design change, such as a new flow across services or a changed data path,
-  gets a `services` or `mermaid diff` fence in its step. A bump or a fix does
-  not.
+  gets a `services` or `mermaid` fence in its step. A bump or a fix does not.
+- A chart renders on github.com, where most readers see it. Draw the new
+  state with a plain `mermaid` fence, never `mermaid diff` (GitHub cannot
+  parse its `+` and `-` marks): mark what is new green with a `classDef` and
+  `linkStyle`, and say in a line under it what is new and what went. Keep
+  node and state labels to 20 characters and arrow labels to 28, so GitHub
+  does not clip them; give the full wording in a table under the chart.
+  `demo-check.sh` refuses both.
 - A reference names a tracked file. `demo-check.sh` checks that before it
   runs anything, and fails naming the file. Commits are not checked.
 

@@ -12,6 +12,7 @@
 # leading `<sha>:` or `<sha>..<sha>:`) must be a tracked file, by
 # `git ls-files --error-unmatch` from the repository root. A failure prints the
 # path and exits 1. Commits are not checked: CI's checkout is shallow.
+# Then it checks that every mermaid chart renders on github.com (see below).
 #
 # Blocks fenced as anything but `bash` (the step that starts the server is
 # `sh`, what a command prints is `text`) are not run. The shell the blocks run
@@ -69,6 +70,37 @@ done <<EOF_REFS
 $refs
 EOF_REFS
 [ "$missing" -eq 0 ] || exit 1
+
+# Every chart renders on github.com, where outsiders read a demo: no
+# `mermaid diff` fence (GitHub cannot parse its `+` and `-` marks) and every
+# label short enough for one line, since GitHub clips a long one. A node or
+# state label is at most 20 characters, an arrow label at most 28.
+charts=$(awk -v f="$demo" '
+  function check(kind, text, max) {
+    if (length(text) > max) printf "demo-check: %s:%d: %s label \"%s\" is over %d characters\n", f, NR, kind, text, max
+  }
+  /^[[:space:]]*```mermaid/ {
+    if ($0 ~ /^[[:space:]]*```mermaid[[:space:]]+diff/)
+      printf "demo-check: %s:%d: a mermaid diff fence does not render on github.com; use mermaid and mark what is new\n", f, NR
+    chart = 1; next
+  }
+  chart && /^[[:space:]]*```/ { chart = 0; next }
+  chart && !/^[[:space:]]*%%/ {
+    rest = $0
+    while (match(rest, /\|[^|]*\|/)) { check("arrow", substr(rest, RSTART + 1, RLENGTH - 2), 28); rest = substr(rest, RSTART + RLENGTH) }
+    rest = $0
+    if ($0 !~ /-->/) while (match(rest, /\[[^]]*\]/)) { check("node", substr(rest, RSTART + 1, RLENGTH - 2), 20); rest = substr(rest, RSTART + RLENGTH) }
+    if (match($0, / : .*$/)) {
+      if ($0 ~ /-->/) check("arrow", substr($0, RSTART + 3), 28); else check("state", substr($0, RSTART + 3), 20)
+    } else if ($0 ~ /-->/) {
+      rest = $0
+      while (match(rest, /\[[^]]*\]/)) { check("node", substr(rest, RSTART + 1, RLENGTH - 2), 20); rest = substr(rest, RSTART + RLENGTH) }
+    }
+  }' "$demo")
+if [ -n "$charts" ]; then
+  printf '%s\n' "$charts" >&2
+  exit 1
+fi
 
 server_bin=${MANSIO_SERVER_BIN:-$root/target/debug/mansio-server}
 cli_bin=${MANSIO_BIN:-$root/target/debug/mansio}
