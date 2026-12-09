@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks that demo-check.sh fails on a failing block and names the block and
 # the first failing command, that it fails on a reference to a file that is
-# not tracked before it builds or starts anything, that a page that passes
+# not tracked or on a chart github.com would not render, before it builds or
+# starts anything, that a page that passes
 # exits 0, that a page that hangs is ended at MANSIO_DEMO_TIMEOUT_SECONDS
 # with status 124 and its server stopped, and that a bound that is not a
 # number is refused before anything is built.
@@ -24,6 +25,18 @@ printf '%s\n' "$out"
 [ "$status" -ne 0 ] || { echo "demo-check-test: expected a non-zero exit for a bad reference" >&2; exit 1; }
 grep -qF "reference [[docs/nope.md]]" <<<"$out" || { echo "demo-check-test: bad reference not named" >&2; exit 1; }
 ! grep -qE 'cargo|Compiling|demo-check: the server' <<<"$out" || { echo "demo-check-test: the reference check ran after a build or a server start" >&2; exit 1; }
+
+# A chart that would not render on github.com, a mermaid diff fence or a
+# label too long for one line, fails before anything is built.
+out=$(MANSIO_SERVER_BIN=/nonexistent/mansio-server MANSIO_BIN=/nonexistent/mansio PATH=/usr/bin:/bin \
+  "$here/demo-check.sh" "$here/fixtures/bad-chart-demo.md" 2>&1)
+status=$?
+printf '%s\n' "$out"
+[ "$status" -ne 0 ] || { echo "demo-check-test: expected a non-zero exit for a bad chart" >&2; exit 1; }
+grep -qF "a mermaid diff fence does not render" <<<"$out" || { echo "demo-check-test: the diff fence was not named" >&2; exit 1; }
+grep -qF "arrow label \"an arrow label" <<<"$out" || { echo "demo-check-test: the long arrow label was not named" >&2; exit 1; }
+grep -qF "node label \"a node label" <<<"$out" || { echo "demo-check-test: the long node label was not named" >&2; exit 1; }
+! grep -qE 'cargo|Compiling|demo-check: the server' <<<"$out" || { echo "demo-check-test: the chart check ran after a build or a server start" >&2; exit 1; }
 
 # A page whose blocks all pass exits 0 and says so.
 out=$("$here/demo-check.sh" "$here/fixtures/passing-demo.md" 2>&1)
