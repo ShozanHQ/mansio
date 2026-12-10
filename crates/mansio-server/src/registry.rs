@@ -2,13 +2,14 @@
 //!
 //! The registry is a projection of a log the server keeps in the broker where
 //! no credential can reach it ([`mansio_core::Broker::system_append`]): a `created` record
-//! for each credential issued and a `revoked` record for each withdrawn,
-//! `blocked` and `unblocked` for each block and unblock, and `seen` for when a
-//! principal first made a request. On start the log is read from the beginning
-//! and the registry rebuilt. That log is kept forever, so it grows with the
-//! principals and their changes and never with their activity: a later
-//! request is a `seen` record in a log of its own
-//! ([`mansio_core::SystemLog::Seen`]), which keeps a record for a window. Nothing secret is in it: not the credential, only a
+//! for each credential issued and a `revoked` record for each withdrawn, and
+//! `blocked` and `unblocked` for each block and unblock. On start the log is
+//! read from the beginning and the registry rebuilt. That log is kept forever,
+//! so it grows with the principals and their changes and never with their
+//! activity: a request is a `seen` record in a log of its own, the first in
+//! [`mansio_core::SystemLog::FirstSeen`], which is kept forever and holds one
+//! per principal, and a later one in [`mansio_core::SystemLog::Seen`], which
+//! keeps a record for a window. Nothing secret is in it: not the credential, only a
 //! digest of it that finds the principal a presented credential belongs to
 //! without asking the broker, and not the password of the broker user, which
 //! nobody knows.
@@ -37,10 +38,11 @@ use crate::error::ApiError;
 /// keeps reading the earlier ones: a record that was valid when it was written
 /// is a principal for as long as the log is kept. A record that only adds a
 /// field an earlier server ignores keeps the version. A new kind of record
-/// does not: `blocked`, `unblocked` and `seen` are version 1 too, and a server
-/// from before issuers fails its load on the first of them, so every server
-/// that shares a broker is upgraded before any serves a request, and once one
-/// has, going back to a server from before issuers is not supported.
+/// does not: `blocked` and `unblocked` are version 1 too, and a server from
+/// before issuers fails its load on the first of them. Only an admin's block
+/// or unblock writes one; a request writes `seen` records to logs of their
+/// own, which an earlier server does not read, so serving traffic during a
+/// rolling upgrade leaves the servers not yet upgraded working.
 const VERSION: u64 = 1;
 
 /// One record of the log.
@@ -69,8 +71,9 @@ pub(crate) enum Entry {
         by: Principal,
         at: Timestamp,
     },
-    /// The principal made a request with its credential: in the principals
-    /// log its first, in the `seen` log a later one.
+    /// The principal made a request with its credential: in the `first_seen`
+    /// log its first, in the `seen` log a later one. None is written to the
+    /// principals log.
     Seen {
         issuer: Issuer,
         subject: PrincipalSubject,
@@ -250,7 +253,7 @@ pub(crate) struct Status {
     pub(crate) first_seen: Option<i64>,
     /// When it last made a request.
     pub(crate) last_seen: Option<i64>,
-    /// Whether its first seen is in the principals log, or claimed for
+    /// Whether its first seen is in the `first_seen` log, or claimed for
     /// writing there.
     pub(crate) first_saved: bool,
     /// When a `seen` record was last written for it, or claimed for writing:
@@ -296,6 +299,16 @@ impl Record {
             .is_some_and(|expires| expires <= now)
     }
 
+    /// What the broker lets the principal do: nothing while it is blocked,
+    /// its scopes otherwise.
+    pub(crate) fn effective_grants(&self) -> &[Grant] {
+        if self.status.blocked.is_some() {
+            &[]
+        } else {
+            &self.info.scopes
+        }
+    }
+
     /// The issuer and the subject: what the principal is.
     pub(crate) fn key(&self) -> Key {
         key_of(&self.info)
@@ -330,8 +343,8 @@ pub(crate) type Key = (Issuer, PrincipalSubject);
 /// A `seen` record to write, claimed so that no other request writes it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Claim {
-    /// The first seen, for the principals log; otherwise a later one, for the
-    /// `seen` log.
+    /// The first seen, for the `first_seen` log; otherwise a later one, for
+    /// the `seen` log.
     pub(crate) first: bool,
     /// The time the record names, in milliseconds since the Unix epoch.
     pub(crate) at: i64,
@@ -410,6 +423,7 @@ impl Registry {
                 status.blocked = None;
                 status.unblocked = Some(ChangedBy { by, at });
             }),
+            // Not written to this log: one found here is read as a first seen.
             Entry::Seen {
                 issuer,
                 subject,
@@ -418,20 +432,21 @@ impl Registry {
         }
     }
 
-    /// Take a record of the `seen` log into account. Only `seen` records are
-    /// written there; anything else is ignored.
-    pub(crate) fn apply_seen(&self, entry: Entry) {
+    /// Take a record of the `first_seen` log (`first`) or of the `seen` log
+    /// into account. Only `seen` records are written there; anything else is
+    /// ignored.
+    pub(crate) fn apply_seen(&self, entry: Entry, first: bool) {
         if let Entry::Seen {
             issuer,
             subject,
             at,
         } = entry
         {
-            self.seen(&(issuer, subject), &at, false);
+            self.seen(&(issuer, subject), &at, first);
         }
     }
 
-    /// A `seen` record: from the principals log it is the first seen, kept
+    /// A `seen` record: from the `first_seen` log it is the first seen, kept
     /// for good; from the `seen` log a later one.
     fn seen(&self, key: &Key, at: &Timestamp, first: bool) {
         let Some(at) = at.unix_millis() else { return };
@@ -521,7 +536,7 @@ impl Registry {
     }
 
     /// Note that the principal made a request at `now`. Says which `seen`
-    /// record should be written, if any: the first seen to the principals
+    /// record should be written, if any: the first seen to the `first_seen`
     /// log, once; then to the `seen` log, once `every` milliseconds have
     /// passed since the last record. Saying so claims it, so that requests at
     /// the same moment write one record and not one each; a write that fails
@@ -578,7 +593,7 @@ impl Registry {
     /// written there `older_than` milliseconds or more before `now`, to be
     /// written again before the log drops it. Each is claimed, as by
     /// [`Registry::saw`]. One whose last seen is its first seen is left: the
-    /// principals log keeps that for good.
+    /// `first_seen` log keeps that for good.
     pub(crate) fn stale(&self, now: i64, older_than: i64) -> Vec<(Record, Claim)> {
         let mut inner = self.lock();
         let mut stale = Vec::new();
@@ -1012,7 +1027,7 @@ mod tests {
         let key = (a.issuer.clone(), a.subject.clone());
         registry.insert(record(&a, 1));
         let first = registry.saw(&key, 1_000, 60_000).unwrap();
-        assert!(first.first, "the first goes to the principals log");
+        assert!(first.first, "the first goes to the first_seen log");
         assert_eq!(first.at, 1_000);
         assert_eq!(registry.saw(&key, 2_000, 60_000), None);
         assert_eq!(registry.saw(&key, 60_999, 60_000), None);
@@ -1061,7 +1076,7 @@ mod tests {
         registry.insert(record(&b, 2));
         registry.saw(&key, 1_000, 60_000).unwrap();
         registry.saw(&key, 61_000, 60_000).unwrap();
-        // b asked once: the principals log keeps that for good.
+        // b asked once: the first_seen log keeps that for good.
         registry.saw(&only_once, 1_000, 60_000).unwrap();
         assert!(registry.stale(100_000, 50_000).is_empty(), "too soon");
         let stale = registry.stale(111_000, 50_000);
@@ -1076,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seen_log_moves_last_seen_and_the_principals_log_keeps_the_first() {
+    fn the_seen_log_moves_last_seen_and_the_first_seen_log_keeps_the_first() {
         let registry = Registry::default();
         let a = info("a", "acme", "2026-10-26T12:00:00Z", None);
         let key = (a.issuer.clone(), a.subject.clone());
@@ -1087,13 +1102,16 @@ mod tests {
             at: at(text),
         };
         registry.apply(created(&a, 1));
-        registry.apply(seen("2026-10-26T12:05:00Z"));
-        registry.apply_seen(seen("2026-10-27T09:00:00Z"));
-        // Only `seen` counts in the seen log.
-        registry.apply_seen(Entry::Revoked {
-            id: a.id,
-            at: at("2026-10-27T10:00:00Z"),
-        });
+        registry.apply_seen(seen("2026-10-26T12:05:00Z"), true);
+        registry.apply_seen(seen("2026-10-27T09:00:00Z"), false);
+        // Only `seen` counts in the seen logs.
+        registry.apply_seen(
+            Entry::Revoked {
+                id: a.id,
+                at: at("2026-10-27T10:00:00Z"),
+            },
+            false,
+        );
         let status = registry.by_key(&key).unwrap().status;
         assert_eq!(status.first_seen, at("2026-10-26T12:05:00Z").unix_millis());
         assert_eq!(status.last_seen, at("2026-10-27T09:00:00Z").unix_millis());

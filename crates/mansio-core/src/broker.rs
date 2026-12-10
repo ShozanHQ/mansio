@@ -83,17 +83,23 @@ pub enum SystemLog {
     /// with how long the server has run: a server writes an idle principal's
     /// last seen again before the window ends, so that it is not lost.
     Seen,
+    /// When each principal first made a request: one record per principal,
+    /// kept forever, apart from the principals log so that a request never
+    /// writes a record there that a server from before first seen cannot
+    /// read, and apart from `Seen` so that the window never drops it.
+    FirstSeen,
 }
 
 impl SystemLog {
     /// Every log.
-    pub const ALL: [SystemLog; 6] = [
+    pub const ALL: [SystemLog; 7] = [
         SystemLog::Principals,
         SystemLog::Webhooks,
         SystemLog::Cursors,
         SystemLog::Idempotency,
         SystemLog::Owners,
         SystemLog::Seen,
+        SystemLog::FirstSeen,
     ];
 
     /// The name of the log: the topic it lives in.
@@ -106,6 +112,7 @@ impl SystemLog {
             SystemLog::Idempotency => "idempotency",
             SystemLog::Owners => "owners",
             SystemLog::Seen => "seen",
+            SystemLog::FirstSeen => "first_seen",
         }
     }
 }

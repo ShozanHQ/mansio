@@ -43,6 +43,12 @@ shows it at once; another server, or this one after a restart, shows it within
 latest for `MANSIO_LAST_SEEN_RETENTION_SECONDS`, writing an idle principal's
 latest again before that window ends, so neither is lost.
 
+Upgrading: requests write first and last seen to logs of their own, so servers
+that share a broker can be upgraded one at a time while they serve traffic. A
+block or an unblock is a record a server from before issuers cannot read: it
+refuses every credential with 503 from then on, so upgrade every server before
+anyone blocks or unblocks a principal.
+
 A `registry_list` answer:
 
 ```json

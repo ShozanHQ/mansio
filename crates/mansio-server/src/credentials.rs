@@ -155,8 +155,20 @@ struct Followed {
     logged: Option<i64>,
     /// How far the `seen` log has been read.
     seen_next: u64,
-    /// When a failure to read the `seen` log was last logged.
+    /// How far the `first_seen` log has been read.
+    first_seen_next: u64,
+    /// When a failure to read the `seen` or `first_seen` log was last logged.
     seen_logged: Option<i64>,
+}
+
+/// Whether something last logged at `logged` is due to be logged again at
+/// `now`, `wait` milliseconds on; if it is, `logged` becomes `now`.
+fn log_due(logged: &mut Option<i64>, now: i64, wait: i64) -> bool {
+    if logged.is_some_and(|at| (0..wait).contains(&now.saturating_sub(at))) {
+        return false;
+    }
+    *logged = Some(now);
+    true
 }
 
 impl std::fmt::Debug for Credentials {
@@ -291,18 +303,13 @@ impl Credentials {
         followed.logged = None;
         followed.at = Some(self.clock.now_millis());
         followed.seen_next = 0;
+        followed.first_seen_next = 0;
         self.follow_seen(&mut followed).await;
         drop(followed);
         for record in self.registry.all() {
-            // A blocked principal may read nothing.
-            let grants = if record.status.blocked.is_some() {
-                &[][..]
-            } else {
-                &record.info.scopes[..]
-            };
             let told = self
                 .broker
-                .set_grants(record.user, &record.info.tenant, grants)
+                .set_grants(record.user, &record.info.tenant, record.effective_grants())
                 .await;
             match told {
                 Ok(()) => {}
@@ -369,11 +376,7 @@ impl Credentials {
                     Ok(entry) => entries.push(entry),
                     Err(reason) => {
                         let wait = millis(self.settings.recheck);
-                        if !followed
-                            .logged
-                            .is_some_and(|at| (0..wait).contains(&now.saturating_sub(at)))
-                        {
-                            followed.logged = Some(now);
+                        if log_due(&mut followed.logged, now, wait) {
                             error!(
                                 offset = record.offset,
                                 %reason,
@@ -439,14 +442,9 @@ impl Credentials {
             let Some(record) = self.registry.by_key(&key) else {
                 continue;
             };
-            let grants = if record.status.blocked.is_some() {
-                &[][..]
-            } else {
-                &record.info.scopes[..]
-            };
             if let Err(error) = self
                 .broker
-                .set_grants(record.user, &record.info.tenant, grants)
+                .set_grants(record.user, &record.info.tenant, record.effective_grants())
                 .await
             {
                 warn!(principal = %record.info.id, %error, "the broker could not be told the scopes of a principal blocked or unblocked on another server; the next start sets them from the log");
@@ -454,45 +452,51 @@ impl Credentials {
         }
     }
 
-    /// Read the `seen` log on from where it was last read, and take each
-    /// principal's last seen from it. Last seen decides nothing about access,
-    /// so a log that cannot be read leaves it as it was and refuses nobody,
-    /// and a record that cannot be read is skipped. Either is logged once an
-    /// interval.
+    /// Read the `first_seen` and `seen` logs on from where they were last
+    /// read, and take each principal's first and last seen from them. Neither
+    /// decides anything about access, so a log that cannot be read leaves them
+    /// as they were and refuses nobody, and a record that cannot be read is
+    /// skipped. Either is logged once an interval.
     async fn follow_seen(&self, followed: &mut Followed) {
+        let mut logged = followed.seen_logged;
+        followed.first_seen_next = self
+            .follow_seen_log(SystemLog::FirstSeen, followed.first_seen_next, &mut logged)
+            .await;
+        followed.seen_next = self
+            .follow_seen_log(SystemLog::Seen, followed.seen_next, &mut logged)
+            .await;
+        followed.seen_logged = logged;
+    }
+
+    /// Read one of the logs of when principals were seen from `offset` on,
+    /// and say how far it was read.
+    async fn follow_seen_log(
+        &self,
+        log: SystemLog,
+        mut offset: u64,
+        logged: &mut Option<i64>,
+    ) -> u64 {
         let now = self.clock.now_millis();
         let wait = millis(self.settings.recheck);
-        let mut offset = followed.seen_next;
+        let first = log == SystemLog::FirstSeen;
         loop {
-            let batch = match self
-                .broker
-                .system_read(SystemLog::Seen, offset, self.page)
-                .await
-            {
+            let batch = match self.broker.system_read(log, offset, self.page).await {
                 Ok(batch) => batch,
                 Err(error) => {
-                    if !followed
-                        .seen_logged
-                        .is_some_and(|at| (0..wait).contains(&now.saturating_sub(at)))
-                    {
-                        followed.seen_logged = Some(now);
-                        warn!(%error, "the log of when principals were last seen could not be read; last seen is shown as it was");
+                    if log_due(logged, now, wait) {
+                        warn!(%error, log = log.as_str(), "a log of when principals were seen could not be read; first and last seen are shown as they were");
                     }
-                    return;
+                    return offset;
                 }
             };
             let Some(last) = batch.last() else { break };
             let next = last.offset.saturating_add(1);
             for record in &batch {
                 match Entry::decode(&record.payload) {
-                    Ok(entry) => self.registry.apply_seen(entry),
+                    Ok(entry) => self.registry.apply_seen(entry, first),
                     Err(reason) => {
-                        if !followed
-                            .seen_logged
-                            .is_some_and(|at| (0..wait).contains(&now.saturating_sub(at)))
-                        {
-                            followed.seen_logged = Some(now);
-                            warn!(offset = record.offset, %reason, "a record of the log of when principals were last seen cannot be read and is skipped");
+                        if log_due(logged, now, wait) {
+                            warn!(offset = record.offset, %reason, log = log.as_str(), "a record of a log of when principals were seen cannot be read and is skipped");
                         }
                     }
                 }
@@ -501,8 +505,8 @@ impl Credentials {
                 break;
             }
             offset = next;
-            followed.seen_next = offset;
         }
+        offset
     }
 
     /// Whether the registry holds every record of the log, as far as the log
@@ -1049,7 +1053,7 @@ impl Credentials {
     }
 
     /// Note a request the principal made: last seen moves at once. The first
-    /// is written to the principals log, which is kept forever, once; later
+    /// is written to the `first_seen` log, which is kept forever, once; later
     /// ones to the `seen` log, which keeps a record for
     /// `MANSIO_LAST_SEEN_RETENTION_SECONDS`, at most once every
     /// `MANSIO_LAST_SEEN_RECORD_SECONDS`. A record that cannot be written is
@@ -1073,7 +1077,7 @@ impl Credentials {
     async fn save_seen(&self, record: &Record, claim: &Claim) -> bool {
         let key = record.key();
         let log = if claim.first {
-            SystemLog::Principals
+            SystemLog::FirstSeen
         } else {
             SystemLog::Seen
         };
@@ -2445,9 +2449,11 @@ mod tests {
                 Some(timestamp(START + 65_000).unwrap())
             )
         );
-        // The principals log, kept forever, holds the first and nothing more.
-        assert_eq!(seen_records(&rig, SystemLog::Principals).await, [START]);
+        // The first_seen log, kept forever, holds the first and nothing more,
+        // and the principals log none.
+        assert_eq!(seen_records(&rig, SystemLog::FirstSeen).await, [START]);
         assert_eq!(seen_records(&rig, SystemLog::Seen).await, [START + 65_000]);
+        assert!(seen_records(&rig, SystemLog::Principals).await.is_empty());
     }
 
     /// The times of the `seen` records in a log, in order.
@@ -2477,14 +2483,46 @@ mod tests {
                 .unwrap()
                 .len()
         };
+        let issued = principals().await;
         rig.credentials.authenticate(&token(&paul)).await.unwrap();
-        let after_first = principals().await;
         for _ in 0..20 {
             rig.clock.advance(Duration::from_secs(61));
             rig.credentials.authenticate(&token(&paul)).await.unwrap();
         }
-        assert_eq!(principals().await, after_first);
-        assert_eq!(seen_records(&rig, SystemLog::Seen).await.len(), 20);
+        rig.clock.advance(Duration::from_secs(3_600));
+        rig.credentials.sweep().await;
+        assert_eq!(principals().await, issued, "not even the first request");
+        assert_eq!(seen_records(&rig, SystemLog::FirstSeen).await, [START]);
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await.len(), 21);
+    }
+
+    #[tokio::test]
+    async fn traffic_writes_nothing_a_server_from_before_issuers_cannot_read() {
+        // A server from before issuers reads only `created` and `revoked`
+        // records, without `v`, issuer or subject it does not ignore: it
+        // shares the broker during a rolling upgrade, so a request on an
+        // upgraded server must not stop its load. Only a block or an unblock,
+        // which an admin asks for, writes a record it cannot read.
+        let rig = Rig::new();
+        let paul = rig.issue("person", "paul", None).await.unwrap();
+        for _ in 0..3 {
+            rig.credentials.authenticate(&token(&paul)).await.unwrap();
+            rig.clock.advance(Duration::from_secs(3_600));
+            rig.credentials.sweep().await;
+        }
+        let ops: Vec<String> = rig
+            .broker
+            .inner
+            .system_read(SystemLog::Principals, 0, 1_000)
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| {
+                let value: serde_json::Value = serde_json::from_slice(&record.payload).unwrap();
+                value["op"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(ops, ["created"]);
     }
 
     #[tokio::test]
@@ -2524,13 +2562,29 @@ mod tests {
         for entry in read(SystemLog::Principals).await {
             trimmed.apply(entry);
         }
+        for entry in read(SystemLog::FirstSeen).await {
+            trimmed.apply_seen(entry, true);
+        }
         // The window has dropped the first record of the seen log.
         for entry in read(SystemLog::Seen).await.skip(1) {
-            trimmed.apply_seen(entry);
+            trimmed.apply_seen(entry, false);
         }
         let listed = trimmed.all()[0].registered();
         assert_eq!(listed.first_seen, Some(timestamp(START).unwrap()));
         assert_eq!(listed.last_seen, Some(timestamp(last).unwrap()));
+
+        // A server down for longer than the window finds the seen log empty:
+        // the first seen is still there, and is the last seen it knows.
+        let dropped = Registry::default();
+        for entry in read(SystemLog::Principals).await {
+            dropped.apply(entry);
+        }
+        for entry in read(SystemLog::FirstSeen).await {
+            dropped.apply_seen(entry, true);
+        }
+        let listed = dropped.all()[0].registered();
+        assert_eq!(listed.first_seen, Some(timestamp(START).unwrap()));
+        assert_eq!(listed.last_seen, Some(timestamp(START).unwrap()));
     }
 
     #[tokio::test]
@@ -2567,7 +2621,7 @@ mod tests {
         rig.broker.fail_system_append.store(false, Ordering::SeqCst);
         rig.clock.advance(Duration::from_secs(60));
         rig.credentials.authenticate(&token(&paul)).await.unwrap();
-        assert_eq!(seen_records(&rig, SystemLog::Principals).await, [START]);
+        assert_eq!(seen_records(&rig, SystemLog::FirstSeen).await, [START]);
     }
 
     #[tokio::test]
