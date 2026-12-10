@@ -2400,7 +2400,7 @@ async fn ending_a_holders_leases_records_them_expired_as_revoked_and_retries_the
 
     let ended = rig
         .engine
-        .end_leases_of(&tenant(), &agent("gone"))
+        .end_leases_of(&tenant(), &agent("gone"), LeaseEnd::Revoked)
         .await
         .unwrap();
     assert_eq!(ended, 2);
@@ -2442,7 +2442,7 @@ async fn ending_a_holders_leases_records_them_expired_as_revoked_and_retries_the
     // Nothing is left to end.
     assert_eq!(
         rig.engine
-            .end_leases_of(&tenant(), &agent("gone"))
+            .end_leases_of(&tenant(), &agent("gone"), LeaseEnd::Revoked)
             .await
             .unwrap(),
         0
@@ -2457,7 +2457,7 @@ async fn a_lease_that_ran_out_is_left_to_the_timer_when_its_holder_is_revoked() 
     rig.clock.advance(Duration::from_secs(11));
     let ended = rig
         .engine
-        .end_leases_of(&tenant(), &agent("gone"))
+        .end_leases_of(&tenant(), &agent("gone"), LeaseEnd::Revoked)
         .await
         .unwrap();
     assert_eq!(ended, 0);

@@ -378,6 +378,9 @@ mansio alerts ack --tenant acme --alert ALERTID
 # Credentials and webhooks, with the admin token.
 mansio principals create --kind agent --name builder-1 --tenant acme \
   --scopes '[{"topic":"work.builds","verbs":["claim"]}]' --ttl-seconds 3600
+mansio registry list
+mansio registry block --issuer local --subject SUBJECT
+mansio registry unblock --issuer local --subject SUBJECT
 mansio webhooks create --tenant acme --topic facts.build \
   --endpoint https://example.com/hook --start next
 mansio webhooks list --tenant acme
@@ -534,6 +537,7 @@ or not JSON is a JSON-RPC parse error and does not end the server.
 | `alerts_publish`, `alerts_ack` | Alerts. |
 | `consumers_get`, `consumers_commit` | Where a named consumer stands. |
 | `principals_create`, `principals_list`, `principals_revoke` | Credentials, with the admin token. |
+| `registry_list`, `registry_block`, `registry_unblock` | The registry of issuers and their principals, with the admin token. Block and unblock take `issuer` and `subject`. |
 | `webhooks_create`, `webhooks_list`, `webhooks_delete`, `webhooks_rotate` | Webhooks, with the admin token. `webhooks_create` takes `start`, `first` or `next`. |
 
 Configuration for [Claude Code](docs/mcp-claude-code.md) and
@@ -1098,8 +1102,9 @@ curl -H "Authorization: Bearer $MANSIO_TOKEN" -H 'Content-Type: application/json
         {"topic":"facts.build","verbs":["publish"]},
         {"topic":"work.builds","verbs":["claim"]}]}' \
   http://127.0.0.1:7070/v1/principals
-# 201 {"principal":{"id":"<uuid>","kind":"agent","name":"builder-1","tenant":"acme",
-#      "scopes":[...],"created_at":"...","expires_at":"..."},"credential":"<token>"}
+# 201 {"principal":{"id":"<uuid>","issuer":"local","subject":"<uuid>","kind":"agent",
+#      "name":"builder-1","tenant":"acme","scopes":[...],"created_at":"...",
+#      "expires_at":"..."},"credential":"<token>"}
 
 # principals_list: the principals that have a credential, of one tenant or all.
 curl -H "Authorization: Bearer $MANSIO_TOKEN" 'http://127.0.0.1:7070/v1/principals?tenant=acme'
@@ -1107,7 +1112,21 @@ curl -H "Authorization: Bearer $MANSIO_TOKEN" 'http://127.0.0.1:7070/v1/principa
 
 # principals_revoke: 200 with the principal; its credential stops working.
 curl -X DELETE -H "Authorization: Bearer $MANSIO_TOKEN" http://127.0.0.1:7070/v1/principals/<id>
+
+# registry_list: every issuer, and each principal with when it was first and
+# last seen and whether it is blocked.
+curl -H "Authorization: Bearer $MANSIO_TOKEN" http://127.0.0.1:7070/v1/registry
+# 200 {"issuers":[{"issuer":"local","principals":[{...}]}]}
+
+# registry_block, registry_unblock: by issuer and subject. 200 with the principal.
+curl -X POST -H "Authorization: Bearer $MANSIO_TOKEN" \
+  http://127.0.0.1:7070/v1/registry/issuers/local/subjects/<subject>/block
+curl -X POST -H "Authorization: Bearer $MANSIO_TOKEN" \
+  http://127.0.0.1:7070/v1/registry/issuers/local/subjects/<subject>/unblock
 ```
+
+A principal is its issuer and its subject: [docs/principals.md](docs/principals.md)
+says what they are, and shows a `registry_list` answer.
 
 The credential is in the answer to `principals_create` and nowhere else: mansio
 keeps no copy of it, and it is in no log, fact or record. Present it as
@@ -1146,9 +1165,17 @@ its tenant and no other.
   `MANSIO_CREDENTIAL_RECHECK_SECONDS`, so it takes effect within that time. A
   token that was never issued or was revoked is refused without asking the
   broker.
+- A block refuses the principal's next request with 403 and a message that
+  says it is blocked, takes from its broker user every topic it could read,
+  and ends its leases (each an `expired` fact with the reason `blocked`). An
+  unblock gives it back its scopes; the leases stay ended. Blocking one that
+  is blocked, or unblocking one that is not, is a 409. A block made on another
+  server applies within `MANSIO_CREDENTIAL_RECHECK_SECONDS`.
 - Each issue and revoke is an envelope on `facts.principal`,
   `mansio.principal.created` and `mansio.principal.revoked` (with the reason:
-  `requested`, `expired` or `failed`), recorded in the sink first. The
+  `requested`, `expired` or `failed`), and each block and unblock
+  `mansio.principal.blocked` and `mansio.principal.unblocked` by the admin's
+  principal, recorded in the sink first. The
   generic messages route refuses the topic, and a credential with `facts.*`
   can read it. The principals themselves are kept in a log in the broker that
   no credential can read, and read again on start. Each record in it carries
@@ -1265,6 +1292,8 @@ Every limit, interval and switch is a variable. Nothing else is configured.
 | `MANSIO_CREDENTIAL_RECHECK_SECONDS` | `30` | The longest a credential is trusted without asking the broker again, so the longest a revocation the server did not see itself takes to apply. Also how long the server waits after a registry that could not be loaded before it tries again. |
 | `MANSIO_CREDENTIAL_SWEEP_SECONDS` | `60` | How often expired credentials are revoked. With servers sharing a broker, only a tenant's owner revokes its principals; a revoke asked of another server answers 503. |
 | `MANSIO_CREDENTIAL_FOLLOW_MILLIS` | `1000` | The soonest the principals log is read again for a token the registry does not know, so that tokens never issued cannot make the server read it at every request. Also how long a broker user no record owns is left before it is deleted, when servers share a broker. |
+| `MANSIO_LAST_SEEN_RECORD_SECONDS` | `600` | At least 1. How often a principal's last request is written to the `seen` log. The server that served the request shows it in `registry_list` at once; another server, and this one after a restart, show the last one written. The first request is written at once, to the `first_seen` log, which is kept forever, once per principal. |
+| `MANSIO_LAST_SEEN_RETENTION_SECONDS` | `2592000` | At least four times `MANSIO_LAST_SEEN_RECORD_SECONDS` and `MANSIO_CREDENTIAL_SWEEP_SECONDS`. How long the `seen` log keeps a record (30 days). An idle principal's last seen is written again once half of it has passed, so none is lost; the log, and the time a start takes to read it, stay about this long whatever the time in service. |
 | `MANSIO_SINK_PATH` | `mansio-sink.jsonl` (`/data/sink.jsonl` in the image) | JSON Lines file that every durable publish is appended to before it is published. Empty turns the sink off. |
 | `MANSIO_SINK_SYNC` | `true` | `true` or `false`. Whether the sink syncs each record to disk before the publish goes on. `false` is for development: a crash can lose recent records. |
 | `MANSIO_SINK_URL` | unset | The receiver of the HTTP sink, an `http://` URL with no user information: each durable publish is POSTed there and published with the record it answers ([docs/sink.md](docs/sink.md)). Set together with a non-empty `MANSIO_SINK_PATH` the server refuses to start, so set `MANSIO_SINK_PATH=` beside it in the image. `https://` is refused until TLS comes in a later version. |
@@ -1316,6 +1345,7 @@ Every limit, interval and switch is a variable. Nothing else is configured.
 | `MANSIO_IGGY_LOCATE_WINDOW` | `100` | How many recent messages to search, by message id, when Iggy accepts a publish without saying where it landed. 0 turns the search off. A message that is not found is still answered with 201, without an offset. |
 | `MANSIO_IGGY_SEGMENT_SIZE_BYTES` | `0` | The segment size Iggy gives the topics mansio creates, except `presence` (next row). 0 leaves it to Iggy, which uses 1 GiB. Otherwise a multiple of 512 from 1048576 (1 MiB) to 1073741824. Iggy applies retention to whole segments that have filled and rolled, never to the one it is writing, so this is how coarsely the `MANSIO_RETENTION_*` settings trim a topic. Applied when a topic is created. |
 | `MANSIO_IGGY_PRESENCE_SEGMENT_SIZE_BYTES` | `1048576` | The same for `presence`, which is ephemeral: 1 MiB by default, so a heartbeat is deleted soon after `MANSIO_RETENTION_PRESENCE_SECONDS` instead of waiting for a 1 GiB segment to fill. 0 leaves it to Iggy. Applied when a topic is created. |
+| `MANSIO_IGGY_SEEN_SEGMENT_SIZE_BYTES` | `16777216` | The same for the server's `seen` log of when principals were last seen, which expires after `MANSIO_LAST_SEEN_RETENTION_SECONDS`: 16 MiB by default, so the log stays close to that window. 0 leaves it to Iggy. Applied when the log is created. |
 | `MANSIO_IGGY_DURABILITY` | `persisted` | When Iggy confirms a write to `facts.*`, `work.*`, `alerts` and `dead`: `persisted` or `replicated`. See [Durability](#durability). |
 | `MANSIO_IGGY_PRESENCE_DURABILITY` | `replicated` | The same for `presence`, which is ephemeral. |
 | `MANSIO_RETENTION_FACTS_SECONDS` | `0` | How long Iggy keeps `facts.*` messages. 0 keeps them forever. |

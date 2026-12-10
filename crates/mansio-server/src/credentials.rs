@@ -22,8 +22,9 @@ use std::time::Duration;
 
 use mansio_core::api::{CreatePrincipal, Issued};
 use mansio_core::{
-    Broker, BrokerError, BrokerUser, Credential, Principal, PrincipalEvent, PrincipalFact,
-    PrincipalId, PrincipalInfo, PrincipalKind, RevokeReason, SystemLog, TenantId, Timestamp,
+    Broker, BrokerError, BrokerUser, Credential, Issuer, Principal, PrincipalEvent, PrincipalFact,
+    PrincipalId, PrincipalInfo, PrincipalKind, PrincipalSubject, RegisteredPrincipal,
+    RegistryIssuer, RevokeReason, SystemLog, TenantId, Timestamp,
 };
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::MissedTickBehavior;
@@ -31,10 +32,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::auth::Actor;
 use crate::clock::Clock;
-use crate::engine::Engine;
+use crate::engine::{Engine, LeaseEnd};
 use crate::error::ApiError;
 use crate::facts::{ENGINE_PRINCIPAL, Facts};
-use crate::registry::{Entry, Record, Registry};
+use crate::registry::{Claim, Entry, Record, Registry};
 use crate::settings::CredentialSettings;
 
 /// The kind of principal whose credential always expires.
@@ -129,6 +130,9 @@ pub struct Credentials {
     /// server has made and not yet recorded, so it is deleted only if it is
     /// still unowned `MANSIO_CREDENTIAL_FOLLOW_MILLIS` later.
     unowned: StdMutex<HashMap<BrokerUser, i64>>,
+    /// Held through a block or an unblock, so that two at once cannot leave
+    /// the broker and the log disagreeing.
+    changing: Mutex<()>,
 }
 
 /// Where the tail of the principals log stands.
@@ -136,11 +140,35 @@ pub struct Credentials {
 struct Followed {
     next: u64,
     at: Option<i64>,
-    /// The last read stopped at a record it could not decode.
+    /// The last read stopped at a record that could not be decoded. Until a
+    /// read gets past it, every call inside the follow window says so too,
+    /// and `/healthz` says `degraded`.
     stuck: bool,
+    /// The last read failed because the log could not be read. Every call
+    /// inside the follow window says the log was not read to its end, so
+    /// that a principal due a recheck is refused rather than let through
+    /// past a block it may not know of; `/healthz` is not changed by it, as
+    /// the next read, after the window, may well succeed.
+    unread: bool,
     /// When the record that stopped the read was last logged, so that it is
     /// one line an interval, as `load` logs a failure.
     logged: Option<i64>,
+    /// How far the `seen` log has been read.
+    seen_next: u64,
+    /// How far the `first_seen` log has been read.
+    first_seen_next: u64,
+    /// When a failure to read the `seen` or `first_seen` log was last logged.
+    seen_logged: Option<i64>,
+}
+
+/// Whether something last logged at `logged` is due to be logged again at
+/// `now`, `wait` milliseconds on; if it is, `logged` becomes `now`.
+fn log_due(logged: &mut Option<i64>, now: i64, wait: i64) -> bool {
+    if logged.is_some_and(|at| (0..wait).contains(&now.saturating_sub(at))) {
+        return false;
+    }
+    *logged = Some(now);
+    true
 }
 
 impl std::fmt::Debug for Credentials {
@@ -178,6 +206,7 @@ impl Credentials {
             checked: StdMutex::default(),
             followed: Mutex::new(Followed::default()),
             unowned: StdMutex::default(),
+            changing: Mutex::new(()),
         }
     }
 
@@ -270,13 +299,17 @@ impl Credentials {
         }
         followed.next = offset;
         followed.stuck = false;
+        followed.unread = false;
         followed.logged = None;
         followed.at = Some(self.clock.now_millis());
+        followed.seen_next = 0;
+        followed.first_seen_next = 0;
+        self.follow_seen(&mut followed).await;
         drop(followed);
         for record in self.registry.all() {
             let told = self
                 .broker
-                .set_grants(record.user, &record.info.tenant, &record.info.scopes)
+                .set_grants(record.user, &record.info.tenant, record.effective_grants())
                 .await;
             match told {
                 Ok(()) => {}
@@ -304,7 +337,8 @@ impl Credentials {
     /// it, as `rebuild` fails on it, so that the registry is never taken to be
     /// whole when it is not. Returns whether the log was read to its end;
     /// callers that would delete what no record owns must not go on when it
-    /// was not. A failed read is tried again at the next call.
+    /// was not. A read that failed is tried again by the first call after the
+    /// window, and every call inside it says the log was not read to its end.
     async fn follow(&self, force: bool) -> bool {
         let mut followed = self.followed.lock().await;
         let now = self.clock.now_millis();
@@ -314,7 +348,7 @@ impl Credentials {
                 .at
                 .is_some_and(|at| (0..wait).contains(&now.saturating_sub(at)))
         {
-            return !followed.stuck;
+            return !followed.stuck && !followed.unread;
         }
         followed.at = Some(now);
         let mut entries = Vec::new();
@@ -329,6 +363,9 @@ impl Credentials {
                 Ok(batch) => batch,
                 Err(error) => {
                     warn!(%error, "the principals log could not be read for records of other servers");
+                    // Noted, so that a call inside the window does not take
+                    // the registry to be whole without reading the log.
+                    followed.unread = true;
                     return false;
                 }
             };
@@ -339,11 +376,7 @@ impl Credentials {
                     Ok(entry) => entries.push(entry),
                     Err(reason) => {
                         let wait = millis(self.settings.recheck);
-                        if !followed
-                            .logged
-                            .is_some_and(|at| (0..wait).contains(&now.saturating_sub(at)))
-                        {
-                            followed.logged = Some(now);
+                        if log_due(&mut followed.logged, now, wait) {
                             error!(
                                 offset = record.offset,
                                 %reason,
@@ -364,22 +397,126 @@ impl Credentials {
         }
         // Applied together, so that a principal revoked in this very log is
         // never seen alive by a request in between.
+        let mut regranted = Vec::new();
         for entry in entries {
+            if let Entry::Blocked {
+                issuer, subject, ..
+            }
+            | Entry::Unblocked {
+                issuer, subject, ..
+            } = &entry
+            {
+                regranted.push((issuer.clone(), subject.clone()));
+            }
             self.registry.apply(entry);
         }
         followed.next = offset;
         followed.stuck = !whole;
+        followed.unread = false;
         if whole {
             followed.logged = None;
+            // After the principals, so that a principal another server has
+            // just issued is known before its last seen is read.
+            self.follow_seen(&mut followed).await;
         }
+        drop(followed);
+        self.regrant(regranted).await;
         whole
+    }
+
+    /// Tell this server's broker what each principal blocked or unblocked in
+    /// the records just read may do now. The server that made the change told
+    /// the broker, but a broker client keeps its own copy of every user's
+    /// scopes and gives them to the broker again whenever it makes a topic or
+    /// a stream, so a copy left as it was would undo a block another server
+    /// made, or an unblock. A change made here is told again, which does no
+    /// harm. One the broker cannot be told about is logged, and the next
+    /// start sets it from the log.
+    async fn regrant(&self, keys: Vec<(Issuer, PrincipalSubject)>) {
+        if keys.is_empty() {
+            return;
+        }
+        // In step with a block or an unblock made here.
+        let _changing = self.changing.lock().await;
+        for key in keys {
+            let Some(record) = self.registry.by_key(&key) else {
+                continue;
+            };
+            if let Err(error) = self
+                .broker
+                .set_grants(record.user, &record.info.tenant, record.effective_grants())
+                .await
+            {
+                warn!(principal = %record.info.id, %error, "the broker could not be told the scopes of a principal blocked or unblocked on another server; the next start sets them from the log");
+            }
+        }
+    }
+
+    /// Read the `first_seen` and `seen` logs on from where they were last
+    /// read, and take each principal's first and last seen from them. Neither
+    /// decides anything about access, so a log that cannot be read leaves them
+    /// as they were and refuses nobody, and a record that cannot be read is
+    /// skipped. Either is logged once an interval.
+    async fn follow_seen(&self, followed: &mut Followed) {
+        let mut logged = followed.seen_logged;
+        followed.first_seen_next = self
+            .follow_seen_log(SystemLog::FirstSeen, followed.first_seen_next, &mut logged)
+            .await;
+        followed.seen_next = self
+            .follow_seen_log(SystemLog::Seen, followed.seen_next, &mut logged)
+            .await;
+        followed.seen_logged = logged;
+    }
+
+    /// Read one of the logs of when principals were seen from `offset` on,
+    /// and say how far it was read.
+    async fn follow_seen_log(
+        &self,
+        log: SystemLog,
+        mut offset: u64,
+        logged: &mut Option<i64>,
+    ) -> u64 {
+        let now = self.clock.now_millis();
+        let wait = millis(self.settings.recheck);
+        let first = log == SystemLog::FirstSeen;
+        loop {
+            let batch = match self.broker.system_read(log, offset, self.page).await {
+                Ok(batch) => batch,
+                Err(error) => {
+                    if log_due(logged, now, wait) {
+                        warn!(%error, log = log.as_str(), "a log of when principals were seen could not be read; first and last seen are shown as they were");
+                    }
+                    return offset;
+                }
+            };
+            let Some(last) = batch.last() else { break };
+            let next = last.offset.saturating_add(1);
+            for record in &batch {
+                match Entry::decode(&record.payload) {
+                    Ok(entry) => self.registry.apply_seen(entry, first),
+                    Err(reason) => {
+                        if log_due(logged, now, wait) {
+                            warn!(offset = record.offset, %reason, log = log.as_str(), "a record of a log of when principals were seen cannot be read and is skipped");
+                        }
+                    }
+                }
+            }
+            if next <= offset {
+                break;
+            }
+            offset = next;
+        }
+        offset
     }
 
     /// Whether the registry holds every record of the log, as far as the log
     /// was last read. False while a record cannot be read: a credential issued
-    /// after it is not known, and `/healthz` says so.
+    /// after it is not known, and `/healthz` says so. A read of the log that
+    /// failed does not make it false: it is tried again after the follow
+    /// window, and in the meantime only principals due a recheck are refused.
     pub async fn whole(&self) -> bool {
-        self.follow(false).await
+        self.follow(false).await;
+        !self.followed.lock().await.stuck
     }
 
     /// Delete the broker users made for principals that no record owns. Called
@@ -459,18 +596,22 @@ impl Credentials {
     /// A token that was never issued, or was revoked, is refused here, and the
     /// broker is not asked about it. For one that was issued the broker is
     /// asked, if it has not been for `MANSIO_CREDENTIAL_RECHECK_SECONDS`, and
-    /// has to say that the token is still accepted and is its user's. Whatever
-    /// the broker says, a principal whose expiry has passed is refused.
+    /// has to say that the token is still accepted and is its user's; the log
+    /// is read again then too, so that a block made on another server applies
+    /// here within that time. Whatever the broker says, a principal whose
+    /// expiry has passed is refused, and a blocked one is refused with 403.
+    /// A request that is let through moves the principal's last seen.
     ///
     /// # Errors
     ///
-    /// Returns 401 for a token that is not a current principal's, and 503 if
-    /// the broker cannot be asked.
+    /// Returns 401 for a token that is not a current principal's, 403 for a
+    /// blocked principal's, and 503 if the broker cannot be asked or, when the
+    /// principal is due a recheck, the log cannot be read to its end.
     pub(crate) async fn authenticate(&self, presented: &str) -> Result<Actor, ApiError> {
         self.load().await?;
         let credential = Credential::new(presented);
         let digest = credential.digest();
-        let record = match self.registry.by_digest(&digest) {
+        let mut record = match self.registry.by_digest(&digest) {
             Some(record) => record,
             None => {
                 // It may have been issued by another server since this one read
@@ -495,11 +636,29 @@ impl Credentials {
             .get(&record.info.id)
             .is_some_and(|at| (0..recheck).contains(&now.saturating_sub(*at)));
         if !recent {
+            // Another server may have blocked or revoked it since this one
+            // last read the log. If the log cannot be read to its end, a block
+            // written there may be unknown here, and the broker still accepts a
+            // blocked principal's token, so the record is not trusted.
+            if !self.follow(false).await {
+                return Err(not_loaded());
+            }
+            record = self
+                .registry
+                .by_digest(&digest)
+                .ok_or(ApiError::Unauthorized)?;
             if self.broker.identify(&credential).await? != record.user {
                 return Err(ApiError::Unauthorized);
             }
             self.checked().insert(record.info.id, now);
         }
+        if record.status.blocked.is_some() {
+            return Err(ApiError::Forbidden(format!(
+                "the principal {} {} is blocked",
+                record.info.issuer, record.info.subject
+            )));
+        }
+        self.saw(&record, now).await;
         Ok(Actor::scoped(
             record.info.id,
             record.info.principal(),
@@ -576,8 +735,13 @@ impl Credentials {
         let expires_at = ttl
             .map(|ttl| timestamp(now.saturating_add(millis(ttl))))
             .transpose()?;
+        // A new random id each time, so a subject is never given again, not
+        // even to a principal of the same name.
+        let id = PrincipalId::generate();
         let info = PrincipalInfo {
-            id: PrincipalId::generate(),
+            id,
+            issuer: Issuer::local(),
+            subject: PrincipalSubject::from(id),
             kind,
             name,
             tenant,
@@ -644,11 +808,8 @@ impl Credentials {
             self.record_revoked(by, info, RevokeReason::Failed).await;
             return Err(error.into());
         }
-        self.registry.insert(Record {
-            info: info.clone(),
-            user: minted.user,
-            digest,
-        });
+        self.registry
+            .insert(Record::new(info.clone(), minted.user, digest));
         info!(
             principal = %info.id,
             kind = %info.kind,
@@ -712,25 +873,249 @@ impl Credentials {
         self.checked().remove(&id);
         self.save_revoked(id).await;
         self.record_revoked(by, &record.info, reason).await;
-        self.end_leases(&record.info).await;
+        self.end_leases(&record.info, LeaseEnd::Revoked).await;
         info!(principal = %id, name = %record.info.name, ?reason, "credential revoked");
         Ok(record.info)
     }
 
-    /// End the leases the revoked principal holds, so that nobody waits on a
-    /// holder that can no longer act. If that fails the revocation stands, the
-    /// failure is logged, and each lease ends when it runs out.
-    async fn end_leases(&self, info: &PrincipalInfo) {
+    /// End the leases the revoked or blocked principal holds, so that nobody
+    /// waits on a holder that can no longer act. If that fails the revocation
+    /// or the block stands, the failure is logged, and each lease ends when it
+    /// runs out.
+    async fn end_leases(&self, info: &PrincipalInfo, why: LeaseEnd) {
         match self
             .engine
-            .end_leases_of(&info.tenant, &info.principal())
+            .end_leases_of(&info.tenant, &info.principal(), why)
             .await
         {
             Ok(ended) => {
-                debug!(principal = %info.id, ended, "leases of a revoked principal ended");
+                debug!(principal = %info.id, ended, ?why, "leases of a principal ended");
             }
             Err(error) => {
-                warn!(principal = %info.id, ?error, "the leases of a revoked principal could not be ended");
+                warn!(principal = %info.id, ?error, ?why, "the leases of a principal could not be ended");
+            }
+        }
+    }
+
+    // ---- the registry -----------------------------------------------------
+
+    /// Every issuer and its principals: `registry_list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the registry cannot be loaded.
+    pub(crate) async fn registry(&self) -> Result<Vec<RegistryIssuer>, ApiError> {
+        self.load().await?;
+        Ok(self.registry.issuers())
+    }
+
+    /// Block a principal: `registry_block`. Its credential is refused from
+    /// now on with 403, the broker is told it may read nothing, and its leases
+    /// end. The block is written to the log before it is answered, so that it
+    /// holds on every server and after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns 404 if the issuer has no such subject, 409 if it is blocked
+    /// already, 503 if another server owns its tenant, and 502 or 503 if the
+    /// broker fails, in which case nothing has changed.
+    pub(crate) async fn block(
+        &self,
+        by: &Principal,
+        issuer: Issuer,
+        subject: PrincipalSubject,
+    ) -> Result<RegisteredPrincipal, ApiError> {
+        let _changing = self.changing.lock().await;
+        let found = self.found(&issuer, &subject).await?;
+        if found.status.blocked.is_some() {
+            return Err(ApiError::Conflict(format!(
+                "the principal {issuer} {subject} is blocked already"
+            )));
+        }
+        self.engine.serves(&found.info.tenant).await?;
+        let at = timestamp(self.clock.now_millis())?;
+        let entry = Entry::Blocked {
+            issuer,
+            subject,
+            by: by.clone(),
+            at,
+        };
+        self.change_grants(&found, &entry, &[], &found.info.scopes)
+            .await?;
+        self.registry.apply(entry);
+        self.record_change(PrincipalEvent::Blocked, by, &found.info)
+            .await;
+        self.end_leases(&found.info, LeaseEnd::Blocked).await;
+        info!(principal = %found.info.id, issuer = %found.info.issuer, subject = %found.info.subject, "principal blocked");
+        self.answer(&found)
+    }
+
+    /// Unblock a principal: `registry_unblock`. Its credential works again
+    /// with the scopes it had; the leases that ended stay ended.
+    ///
+    /// # Errors
+    ///
+    /// As [`Credentials::block`], and 409 if it is not blocked.
+    pub(crate) async fn unblock(
+        &self,
+        by: &Principal,
+        issuer: Issuer,
+        subject: PrincipalSubject,
+    ) -> Result<RegisteredPrincipal, ApiError> {
+        let _changing = self.changing.lock().await;
+        let found = self.found(&issuer, &subject).await?;
+        if found.status.blocked.is_none() {
+            return Err(ApiError::Conflict(format!(
+                "the principal {issuer} {subject} is not blocked"
+            )));
+        }
+        self.engine.serves(&found.info.tenant).await?;
+        let at = timestamp(self.clock.now_millis())?;
+        let entry = Entry::Unblocked {
+            issuer,
+            subject,
+            by: by.clone(),
+            at,
+        };
+        self.change_grants(&found, &entry, &found.info.scopes, &[])
+            .await?;
+        self.registry.apply(entry);
+        self.record_change(PrincipalEvent::Unblocked, by, &found.info)
+            .await;
+        info!(principal = %found.info.id, issuer = %found.info.issuer, subject = %found.info.subject, "principal unblocked");
+        self.answer(&found)
+    }
+
+    /// The principal the issuer and subject name, or 404.
+    async fn found(&self, issuer: &Issuer, subject: &PrincipalSubject) -> Result<Record, ApiError> {
+        self.load().await?;
+        self.registry
+            .by_key(&(issuer.clone(), subject.clone()))
+            .ok_or_else(|| ApiError::NotFound(format!("no principal {issuer} {subject}")))
+    }
+
+    /// The principal as it stands now, to answer a block or an unblock with.
+    fn answer(&self, found: &Record) -> Result<RegisteredPrincipal, ApiError> {
+        self.registry
+            .by_key(&found.key())
+            .map(|record| record.registered())
+            .ok_or_else(|| ApiError::NotFound(format!("no principal {}", found.info.id)))
+    }
+
+    /// Give the principal's broker user `grants`, then write `entry` to the
+    /// log. If the log cannot be written the user is given `before` again, so
+    /// that the broker and the registry agree, and the error is returned.
+    async fn change_grants(
+        &self,
+        found: &Record,
+        entry: &Entry,
+        grants: &[mansio_core::Grant],
+        before: &[mansio_core::Grant],
+    ) -> Result<(), ApiError> {
+        let bytes = entry.encode()?;
+        self.broker
+            .set_grants(found.user, &found.info.tenant, grants)
+            .await?;
+        if let Err(error) = self
+            .broker
+            .system_append(SystemLog::Principals, &bytes)
+            .await
+        {
+            if let Err(undo) = self
+                .broker
+                .set_grants(found.user, &found.info.tenant, before)
+                .await
+            {
+                warn!(principal = %found.info.id, error = %undo, "the broker user's scopes could not be put back; the next start sets them from the log");
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Record a block or an unblock in the sink and on `facts.principal`. If
+    /// that fails the change stands and the failure is logged.
+    async fn record_change(&self, event: PrincipalEvent, by: &Principal, info: &PrincipalInfo) {
+        let fact = PrincipalFact {
+            principal: info.clone(),
+            reason: None,
+        };
+        let recorded = async {
+            let envelope = self
+                .facts
+                .principal(event, by, self.clock.now_millis(), &fact)?;
+            self.engine.record(envelope).await
+        }
+        .await;
+        if let Err(error) = recorded {
+            warn!(principal = %info.id, ?error, ?event, "a change to a principal could not be recorded");
+        }
+    }
+
+    /// Note a request the principal made: last seen moves at once. The first
+    /// is written to the `first_seen` log, which is kept forever, once; later
+    /// ones to the `seen` log, which keeps a record for
+    /// `MANSIO_LAST_SEEN_RETENTION_SECONDS`, at most once every
+    /// `MANSIO_LAST_SEEN_RECORD_SECONDS`. A record that cannot be written is
+    /// logged and does not fail the request.
+    async fn saw(&self, record: &Record, now: i64) {
+        let key = record.key();
+        let every = millis(self.settings.last_seen_record);
+        if let Some(claim) = self.registry.saw(&key, now, every)
+            && !self.save_seen(record, &claim).await
+            && claim.first
+        {
+            // Written later with its own time. A later one is not given
+            // back, so a broker that refuses writes is not asked at every
+            // request: the next is an interval on.
+            self.registry.unclaim(&key, &claim);
+        }
+    }
+
+    /// Write a claimed `seen` record, and say whether it was written. A
+    /// failure is logged.
+    async fn save_seen(&self, record: &Record, claim: &Claim) -> bool {
+        let key = record.key();
+        let log = if claim.first {
+            SystemLog::FirstSeen
+        } else {
+            SystemLog::Seen
+        };
+        let saved = async {
+            let (issuer, subject) = key.clone();
+            let bytes = Entry::Seen {
+                issuer,
+                subject,
+                at: timestamp(claim.at)?,
+            }
+            .encode()?;
+            self.broker
+                .system_append(log, &bytes)
+                .await
+                .map_err(ApiError::from)
+        }
+        .await;
+        match saved {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(principal = %record.info.id, ?error, log = log.as_str(), "when a principal was seen could not be written");
+                false
+            }
+        }
+    }
+
+    /// Write again the last seen of the principals that have not asked for
+    /// half of `MANSIO_LAST_SEEN_RETENTION_SECONDS`, before the `seen` log
+    /// drops it. Only the server that serves the principal's tenant does, so
+    /// that several servers do not each write it.
+    async fn refresh_seen(&self, now: i64) {
+        let half = millis(self.settings.last_seen_retention) / 2;
+        for (record, claim) in self.registry.stale(now, half) {
+            // Given back when not written, so that the next sweep tries again.
+            if self.engine.serves(&record.info.tenant).await.is_err()
+                || !self.save_seen(&record, &claim).await
+            {
+                self.registry.unclaim(&record.key(), &claim);
             }
         }
     }
@@ -807,6 +1192,7 @@ impl Credentials {
                 warn!(principal = %id, ?error, "an expired credential could not be revoked");
             }
         }
+        self.refresh_seen(now).await;
         let recheck = millis(self.settings.recheck);
         self.checked().retain(|id, at| {
             (0..recheck).contains(&now.saturating_sub(*at)) && self.registry.get(*id).is_some()
@@ -991,6 +1377,8 @@ mod tests {
             recheck: Duration::from_secs(30),
             follow: Duration::from_millis(1000),
             sweep: Duration::from_secs(10),
+            last_seen_record: Duration::from_secs(60),
+            last_seen_retention: Duration::from_secs(3600),
         }
     }
 
@@ -1961,6 +2349,721 @@ mod tests {
             mansio_core::Action::Send,
             &facts_work
         ));
+    }
+
+    #[tokio::test]
+    async fn a_principal_of_a_server_before_issuers_is_kept_under_the_local_issuer() {
+        let rig = Rig::new();
+        let id = PrincipalId::generate();
+        rig.broker.inner.ensure_tenant(&tenant()).await.unwrap();
+        let made = rig
+            .broker
+            .inner
+            .create_user(&tenant(), &user_name(id), &[], None)
+            .await
+            .unwrap();
+        // The record exactly as the server wrote it before principals had an
+        // issuer and a subject.
+        rig.broker
+            .system_append(
+                SystemLog::Principals,
+                &serde_json::to_vec(&json!({
+                    "op": "created",
+                    "principal": {
+                        "id": id.to_string(),
+                        "kind": "agent",
+                        "name": "builder-1",
+                        "tenant": "acme",
+                        "scopes": [{"topic": "facts.build", "verbs": ["publish"]}],
+                        "created_at": "2026-10-26T12:00:00Z",
+                    },
+                    "user": made.user.0,
+                    "digest": made.credential.digest().to_string(),
+                    "v": 1,
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let upgraded = rig.restart().await;
+        let listed = upgraded.credentials.list(None).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].issuer.as_str(), "local");
+        assert_eq!(listed[0].subject.as_str(), id.to_string());
+        let issuers = upgraded.credentials.registry().await.unwrap();
+        assert_eq!(issuers.len(), 1);
+        assert_eq!(issuers[0].issuer.as_str(), "local");
+        assert_eq!(issuers[0].principals[0].display_name.as_str(), "builder-1");
+        upgraded
+            .credentials
+            .authenticate(&token_of(&made.credential))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_name_created_again_after_its_removal_gets_a_new_subject() {
+        let rig = Rig::new();
+        let first = rig.issue("agent", "builder-1", None).await.unwrap();
+        rig.credentials
+            .revoke(&admin(), first.principal.id, RevokeReason::Requested)
+            .await
+            .unwrap();
+        let second = rig.issue("agent", "builder-1", None).await.unwrap();
+        assert_eq!(first.principal.issuer, second.principal.issuer);
+        assert_ne!(first.principal.subject, second.principal.subject);
+    }
+
+    #[tokio::test]
+    async fn last_seen_moves_on_each_request_and_is_written_once_an_interval() {
+        let rig = Rig::new();
+        // A person, whose credential does not expire while the test waits.
+        let agent = rig.issue("person", "paul", None).await.unwrap();
+        let seen = |rig: &Rig| {
+            let principal = rig.credentials.registry.all()[0].registered();
+            (principal.first_seen, principal.last_seen)
+        };
+        assert_eq!(seen(&rig), (None, None), "not seen until it asks");
+        rig.credentials.authenticate(&token(&agent)).await.unwrap();
+        let first = timestamp(START).unwrap();
+        assert_eq!(seen(&rig), (Some(first.clone()), Some(first.clone())));
+        rig.clock.advance(Duration::from_secs(5));
+        rig.credentials.authenticate(&token(&agent)).await.unwrap();
+        let later = timestamp(START + 5_000).unwrap();
+        assert_eq!(seen(&rig), (Some(first.clone()), Some(later)));
+
+        // The log has the first; a restart shows what it has.
+        let restarted = rig.restart().await;
+        restarted.credentials.load().await.unwrap();
+        assert_eq!(seen(&restarted), (Some(first.clone()), Some(first.clone())));
+        // Once the interval has passed the next request is written.
+        rig.clock.advance(Duration::from_secs(60));
+        rig.credentials.authenticate(&token(&agent)).await.unwrap();
+        let restarted = rig.restart().await;
+        restarted.credentials.load().await.unwrap();
+        assert_eq!(
+            seen(&restarted),
+            (
+                Some(first.clone()),
+                Some(timestamp(START + 65_000).unwrap())
+            )
+        );
+        // The first_seen log, kept forever, holds the first and nothing more,
+        // and the principals log none.
+        assert_eq!(seen_records(&rig, SystemLog::FirstSeen).await, [START]);
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await, [START + 65_000]);
+        assert!(seen_records(&rig, SystemLog::Principals).await.is_empty());
+    }
+
+    /// The times of the `seen` records in a log, in order.
+    async fn seen_records(rig: &Rig, log: SystemLog) -> Vec<i64> {
+        rig.broker
+            .inner
+            .system_read(log, 0, 1_000)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|record| match Entry::decode(&record.payload).unwrap() {
+                Entry::Seen { at, .. } => at.unix_millis(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn activity_grows_the_seen_log_and_never_the_principals_log() {
+        let rig = Rig::new();
+        let paul = rig.issue("person", "paul", None).await.unwrap();
+        let principals = || async {
+            rig.broker
+                .inner
+                .system_read(SystemLog::Principals, 0, 1_000)
+                .await
+                .unwrap()
+                .len()
+        };
+        let issued = principals().await;
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        for _ in 0..20 {
+            rig.clock.advance(Duration::from_secs(61));
+            rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        }
+        rig.clock.advance(Duration::from_secs(3_600));
+        rig.credentials.sweep().await;
+        assert_eq!(principals().await, issued, "not even the first request");
+        assert_eq!(seen_records(&rig, SystemLog::FirstSeen).await, [START]);
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await.len(), 21);
+    }
+
+    #[tokio::test]
+    async fn traffic_writes_nothing_a_server_from_before_issuers_cannot_read() {
+        // A server from before issuers reads only `created` and `revoked`
+        // records, without `v`, issuer or subject it does not ignore: it
+        // shares the broker during a rolling upgrade, so a request on an
+        // upgraded server must not stop its load. Only a block or an unblock,
+        // which an admin asks for, writes a record it cannot read.
+        let rig = Rig::new();
+        let paul = rig.issue("person", "paul", None).await.unwrap();
+        for _ in 0..3 {
+            rig.credentials.authenticate(&token(&paul)).await.unwrap();
+            rig.clock.advance(Duration::from_secs(3_600));
+            rig.credentials.sweep().await;
+        }
+        let ops: Vec<String> = rig
+            .broker
+            .inner
+            .system_read(SystemLog::Principals, 0, 1_000)
+            .await
+            .unwrap()
+            .iter()
+            .map(|record| {
+                let value: serde_json::Value = serde_json::from_slice(&record.payload).unwrap();
+                value["op"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(ops, ["created"]);
+    }
+
+    #[tokio::test]
+    async fn an_idle_principals_last_seen_is_written_again_before_the_seen_log_drops_it() {
+        let rig = Rig::new();
+        let paul = rig.issue("person", "paul", None).await.unwrap();
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        rig.clock.advance(Duration::from_secs(60));
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        let last = START + 60_000;
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await, [last]);
+        // Half the retention (an hour here) on, the sweep writes it again.
+        rig.clock.advance(Duration::from_secs(1_799));
+        rig.credentials.sweep().await;
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await, [last]);
+        rig.clock.advance(Duration::from_secs(1));
+        rig.credentials.sweep().await;
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await, [last, last]);
+        rig.credentials.sweep().await;
+        assert_eq!(seen_records(&rig, SystemLog::Seen).await.len(), 2, "once");
+
+        // Only the records the window still holds are read back on start:
+        // the last of them is the last seen.
+        let trimmed = Registry::default();
+        let read = |log| {
+            let broker = rig.broker.clone();
+            async move {
+                broker
+                    .inner
+                    .system_read(log, 0, 1_000)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| Entry::decode(&record.payload).unwrap())
+            }
+        };
+        for entry in read(SystemLog::Principals).await {
+            trimmed.apply(entry);
+        }
+        for entry in read(SystemLog::FirstSeen).await {
+            trimmed.apply_seen(entry, true);
+        }
+        // The window has dropped the first record of the seen log.
+        for entry in read(SystemLog::Seen).await.skip(1) {
+            trimmed.apply_seen(entry, false);
+        }
+        let listed = trimmed.all()[0].registered();
+        assert_eq!(listed.first_seen, Some(timestamp(START).unwrap()));
+        assert_eq!(listed.last_seen, Some(timestamp(last).unwrap()));
+
+        // A server down for longer than the window finds the seen log empty:
+        // the first seen is still there, and is the last seen it knows.
+        let dropped = Registry::default();
+        for entry in read(SystemLog::Principals).await {
+            dropped.apply(entry);
+        }
+        for entry in read(SystemLog::FirstSeen).await {
+            dropped.apply_seen(entry, true);
+        }
+        let listed = dropped.all()[0].registered();
+        assert_eq!(listed.first_seen, Some(timestamp(START).unwrap()));
+        assert_eq!(listed.last_seen, Some(timestamp(START).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_seen_log_that_cannot_be_written_or_read_refuses_nobody() {
+        let rig = Rig::new();
+        let paul = rig.issue("person", "paul", None).await.unwrap();
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        rig.broker.fail_system_append.store(true, Ordering::SeqCst);
+        rig.clock.advance(Duration::from_secs(60));
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        rig.broker.fail_system_append.store(false, Ordering::SeqCst);
+        // A record the seen log cannot read is skipped, not a reason to
+        // refuse.
+        rig.broker
+            .inner
+            .system_append(SystemLog::Seen, b"not a record")
+            .await
+            .unwrap();
+        let restarted = rig.restart().await;
+        restarted
+            .credentials
+            .authenticate(&token(&paul))
+            .await
+            .unwrap();
+        assert!(restarted.credentials.whole().await);
+    }
+
+    #[tokio::test]
+    async fn a_first_seen_that_could_not_be_written_is_written_later_with_its_own_time() {
+        let rig = Rig::new();
+        let paul = rig.issue("person", "paul", None).await.unwrap();
+        rig.broker.fail_system_append.store(true, Ordering::SeqCst);
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        rig.broker.fail_system_append.store(false, Ordering::SeqCst);
+        rig.clock.advance(Duration::from_secs(60));
+        rig.credentials.authenticate(&token(&paul)).await.unwrap();
+        assert_eq!(seen_records(&rig, SystemLog::FirstSeen).await, [START]);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_principal_is_refused_loses_its_leases_and_reads_nothing_until_unblocked() {
+        let rig = Rig::new();
+        let agent = rig.issue("agent", "builder-1", None).await.unwrap();
+        let other = rig.issue("agent", "builder-2", None).await.unwrap();
+        leased_to(&rig, &agent.principal.principal()).await;
+        let (issuer, subject) = (
+            agent.principal.issuer.clone(),
+            agent.principal.subject.clone(),
+        );
+        let user = rig
+            .credentials
+            .registry
+            .get(agent.principal.id)
+            .unwrap()
+            .user;
+
+        let blocked = rig
+            .credentials
+            .block(&admin(), issuer.clone(), subject.clone())
+            .await
+            .unwrap();
+        let by = blocked.blocked.clone().unwrap();
+        assert_eq!(by.by, admin());
+        assert_eq!(by.at, timestamp(START).unwrap());
+        let error = rig
+            .credentials
+            .authenticate(&token(&agent))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ApiError::Forbidden(why) if why.contains("blocked")),
+            "{error:?}"
+        );
+        rig.credentials.authenticate(&token(&other)).await.unwrap();
+        assert_eq!(
+            expired_work_facts(&rig).await,
+            [("agent:builder-1".to_owned(), Some("blocked".to_owned()))]
+        );
+        let told = |rig: &Rig| {
+            rig.broker
+                .told
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(told, _, _)| *told == user)
+                .map(|(_, _, grants)| grants.len())
+        };
+        assert_eq!(told(&rig), Some(0), "the broker lets it read nothing");
+        assert!(matches!(
+            rig.credentials
+                .block(&admin(), issuer.clone(), subject.clone())
+                .await,
+            Err(ApiError::Conflict(_))
+        ));
+
+        // A restart keeps the block, and tells the broker so again.
+        let restarted = rig.restart().await;
+        assert!(matches!(
+            restarted.credentials.authenticate(&token(&agent)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert_eq!(told(&restarted), Some(0));
+
+        rig.clock.advance(Duration::from_secs(1));
+        let unblocked = restarted
+            .credentials
+            .unblock(&admin(), issuer.clone(), subject.clone())
+            .await
+            .unwrap();
+        assert_eq!(unblocked.blocked, None);
+        assert_eq!(
+            unblocked.last_blocked.unwrap().at,
+            timestamp(START).unwrap()
+        );
+        assert_eq!(
+            unblocked.unblocked.unwrap().at,
+            timestamp(START + 1_000).unwrap()
+        );
+        restarted
+            .credentials
+            .authenticate(&token(&agent))
+            .await
+            .unwrap();
+        assert_eq!(told(&restarted), Some(1), "its scopes are back");
+        assert!(matches!(
+            restarted
+                .credentials
+                .unblock(&admin(), issuer.clone(), subject.clone())
+                .await,
+            Err(ApiError::Conflict(_))
+        ));
+        let facts: Vec<String> = restarted.facts().await.into_iter().map(|f| f.0).collect();
+        assert_eq!(
+            facts,
+            [
+                "mansio.principal.created",
+                "mansio.principal.created",
+                "mansio.principal.blocked",
+                "mansio.principal.unblocked",
+            ]
+        );
+        // Another issuer's subject of the same text is not this principal.
+        assert!(matches!(
+            restarted
+                .credentials
+                .block(
+                    &admin(),
+                    "https://idp.example.com".parse().unwrap(),
+                    subject
+                )
+                .await,
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_block_another_server_made_applies_here_within_the_recheck() {
+        let broker: Arc<Spy> = Arc::default();
+        let clock = Arc::new(ManualClock::new(START));
+        let one = Rig::over(broker.clone(), clock.clone());
+        let two = Rig::over(broker, clock.clone());
+        let agent = one.issue("agent", "builder-1", None).await.unwrap();
+        two.credentials.authenticate(&token(&agent)).await.unwrap();
+        one.credentials
+            .block(
+                &admin(),
+                agent.principal.issuer.clone(),
+                agent.principal.subject.clone(),
+            )
+            .await
+            .unwrap();
+        clock.advance(settings().recheck);
+        assert!(matches!(
+            two.credentials.authenticate(&token(&agent)).await,
+            Err(ApiError::Forbidden(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_recheck_that_cannot_read_the_log_refuses_rather_than_miss_a_block() {
+        let broker: Arc<Spy> = Arc::default();
+        let clock = Arc::new(ManualClock::new(START));
+        let one = Rig::over(broker.clone(), clock.clone());
+        let two = Rig::over(broker.clone(), clock.clone());
+        let agent = one.issue("agent", "builder-1", None).await.unwrap();
+        two.credentials.authenticate(&token(&agent)).await.unwrap();
+        one.credentials
+            .block(
+                &admin(),
+                agent.principal.issuer.clone(),
+                agent.principal.subject.clone(),
+            )
+            .await
+            .unwrap();
+        broker.fail_system_read.store(true, Ordering::SeqCst);
+        clock.advance(settings().recheck);
+        assert!(matches!(
+            two.credentials.authenticate(&token(&agent)).await,
+            Err(ApiError::Unavailable(_))
+        ));
+        broker.fail_system_read.store(false, Ordering::SeqCst);
+        // A second request inside the follow window does not read the log
+        // again, and is not let through on the record that may miss the
+        // block either.
+        let inside = two.credentials.authenticate(&token(&agent)).await;
+        assert!(
+            matches!(inside, Err(ApiError::Unavailable(_))),
+            "{inside:?}"
+        );
+        // A read that failed is not an unreadable record: `/healthz` is not
+        // made degraded by it.
+        assert!(two.credentials.whole().await);
+        clock.advance(settings().follow);
+        let after = two.credentials.authenticate(&token(&agent)).await;
+        assert!(matches!(after, Err(ApiError::Forbidden(_))), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_of_the_log_that_fails_refuses_a_recheck_and_leaves_health_as_it_was() {
+        let broker: Arc<Spy> = Arc::default();
+        let clock = Arc::new(ManualClock::new(START));
+        let rig = Rig::over(broker.clone(), clock.clone());
+        let agent = rig.issue("agent", "builder-1", None).await.unwrap();
+        rig.credentials.authenticate(&token(&agent)).await.unwrap();
+        broker.fail_system_read.store(true, Ordering::SeqCst);
+        clock.advance(settings().recheck);
+        let refused = rig.credentials.authenticate(&token(&agent)).await;
+        assert!(
+            matches!(refused, Err(ApiError::Unavailable(_))),
+            "{refused:?}"
+        );
+        assert!(rig.credentials.whole().await);
+        broker.fail_system_read.store(false, Ordering::SeqCst);
+        clock.advance(settings().follow);
+        rig.credentials.authenticate(&token(&agent)).await.unwrap();
+        assert!(rig.credentials.whole().await);
+    }
+
+    /// One server's client of a shared broker that, as the Iggy client does,
+    /// keeps its own copy of what each user may do and gives the broker that
+    /// copy again for every user of a tenant when it makes a topic there.
+    struct Copying {
+        shared: Arc<Spy>,
+        users: TestMutex<HashMap<BrokerUser, (TenantId, Vec<Grant>)>>,
+    }
+
+    impl Copying {
+        fn over(shared: Arc<Spy>) -> Arc<Self> {
+            Arc::new(Self {
+                shared,
+                users: TestMutex::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Broker for Copying {
+        async fn tenants(&self) -> Result<Vec<TenantId>, BrokerError> {
+            self.shared.tenants().await
+        }
+
+        async fn topics(&self, tenant: &TenantId) -> Result<Vec<mansio_core::Topic>, BrokerError> {
+            self.shared.topics(tenant).await
+        }
+
+        async fn ensure_tenant(&self, tenant: &TenantId) -> Result<(), BrokerError> {
+            self.shared.ensure_tenant(tenant).await
+        }
+
+        async fn ensure_topic(
+            &self,
+            tenant: &TenantId,
+            topic: &mansio_core::Topic,
+        ) -> Result<(), BrokerError> {
+            self.shared.ensure_topic(tenant, topic).await?;
+            let copy: Vec<(BrokerUser, Vec<Grant>)> = self
+                .users
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, (of, _))| of == tenant)
+                .map(|(user, (_, grants))| (*user, grants.clone()))
+                .collect();
+            for (user, grants) in copy {
+                self.shared.set_grants(user, tenant, &grants).await?;
+            }
+            Ok(())
+        }
+
+        async fn publish(
+            &self,
+            caller: &Caller<'_>,
+            envelope: &Envelope,
+        ) -> Result<Option<u64>, BrokerError> {
+            self.shared.publish(caller, envelope).await
+        }
+
+        async fn poll(
+            &self,
+            caller: &Caller<'_>,
+            tenant: &TenantId,
+            topic: &mansio_core::Topic,
+            offset: u64,
+            max: u32,
+        ) -> Result<Vec<Stored>, BrokerError> {
+            self.shared.poll(caller, tenant, topic, offset, max).await
+        }
+
+        async fn system_append(&self, log: SystemLog, record: &[u8]) -> Result<(), BrokerError> {
+            self.shared.system_append(log, record).await
+        }
+
+        async fn system_read(
+            &self,
+            log: SystemLog,
+            offset: u64,
+            max: u32,
+        ) -> Result<Vec<SystemRecord>, BrokerError> {
+            self.shared.system_read(log, offset, max).await
+        }
+
+        async fn create_user(
+            &self,
+            tenant: &TenantId,
+            name: &str,
+            grants: &[Grant],
+            ttl: Option<Duration>,
+        ) -> Result<Minted, BrokerError> {
+            let minted = self.shared.create_user(tenant, name, grants, ttl).await?;
+            self.users
+                .lock()
+                .unwrap()
+                .insert(minted.user, (tenant.clone(), grants.to_vec()));
+            Ok(minted)
+        }
+
+        async fn set_grants(
+            &self,
+            user: BrokerUser,
+            tenant: &TenantId,
+            grants: &[Grant],
+        ) -> Result<(), BrokerError> {
+            self.shared.set_grants(user, tenant, grants).await?;
+            self.users
+                .lock()
+                .unwrap()
+                .insert(user, (tenant.clone(), grants.to_vec()));
+            Ok(())
+        }
+
+        async fn delete_user(&self, user: BrokerUser) -> Result<(), BrokerError> {
+            self.users.lock().unwrap().remove(&user);
+            self.shared.delete_user(user).await
+        }
+
+        async fn list_users(&self) -> Result<Vec<mansio_core::BrokerUserInfo>, BrokerError> {
+            self.shared.list_users().await
+        }
+
+        async fn identify(&self, credential: &Credential) -> Result<BrokerUser, BrokerError> {
+            self.shared.identify(credential).await
+        }
+    }
+
+    /// A server over its own client of the shared broker.
+    fn server_over(broker: Arc<Copying>, clock: Arc<ManualClock>) -> Arc<Credentials> {
+        let engine = Arc::new(Engine::new(
+            broker.clone(),
+            Arc::new(NoSink),
+            clock.clone(),
+            WorkSettings::default(),
+            100,
+        ));
+        Arc::new(Credentials::new(
+            broker,
+            engine,
+            clock,
+            settings(),
+            admin(),
+            100,
+        ))
+    }
+
+    /// What the shared broker was last told the user may do.
+    fn last_told(broker: &Spy, user: BrokerUser) -> Vec<Grant> {
+        broker
+            .told
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(told, _, _)| *told == user)
+            .map(|(_, _, grants)| grants.clone())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_block_another_server_made_holds_at_the_broker_when_this_one_makes_a_topic() {
+        let shared: Arc<Spy> = Arc::default();
+        let clock = Arc::new(ManualClock::new(START));
+        let one = server_over(Copying::over(shared.clone()), clock.clone());
+        let agent = one
+            .create(&admin(), request("agent", "builder-1", None))
+            .await
+            .unwrap();
+        let record = one.registry.get(agent.principal.id).unwrap();
+        let scopes = record.info.scopes.clone();
+        assert!(!scopes.is_empty());
+        let tenant = record.info.tenant.clone();
+        let topic: mansio_core::Topic = "facts.later".parse().unwrap();
+
+        // Started while the principal was current: its copy holds the scopes.
+        let two_broker = Copying::over(shared.clone());
+        let two = server_over(two_broker.clone(), clock.clone());
+        two.load().await.unwrap();
+        one.block(
+            &admin(),
+            agent.principal.issuer.clone(),
+            agent.principal.subject.clone(),
+        )
+        .await
+        .unwrap();
+        clock.advance(settings().follow);
+        two.sweep().await;
+        two_broker.ensure_topic(&tenant, &topic).await.unwrap();
+        assert_eq!(last_told(&shared, record.user), Vec::<Grant>::new());
+
+        // Started while it was blocked: its copy holds nothing.
+        let three_broker = Copying::over(shared.clone());
+        let three = server_over(three_broker.clone(), clock.clone());
+        three.load().await.unwrap();
+        one.unblock(
+            &admin(),
+            agent.principal.issuer.clone(),
+            agent.principal.subject.clone(),
+        )
+        .await
+        .unwrap();
+        clock.advance(settings().follow);
+        three.sweep().await;
+        let other: mansio_core::Topic = "facts.other".parse().unwrap();
+        three_broker.ensure_topic(&tenant, &other).await.unwrap();
+        assert_eq!(last_told(&shared, record.user), scopes);
+    }
+
+    #[tokio::test]
+    async fn a_block_that_cannot_be_written_changes_nothing() {
+        let rig = Rig::new();
+        let agent = rig.issue("agent", "builder-1", None).await.unwrap();
+        rig.broker.fail_system_append.store(true, Ordering::SeqCst);
+        assert!(
+            rig.credentials
+                .block(
+                    &admin(),
+                    agent.principal.issuer.clone(),
+                    agent.principal.subject.clone(),
+                )
+                .await
+                .is_err()
+        );
+        rig.broker.fail_system_append.store(false, Ordering::SeqCst);
+        rig.credentials.authenticate(&token(&agent)).await.unwrap();
+        let user = rig
+            .credentials
+            .registry
+            .get(agent.principal.id)
+            .unwrap()
+            .user;
+        let last = rig
+            .broker
+            .told
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(told, _, _)| *told == user)
+            .map(|(_, _, grants)| grants.clone());
+        assert_eq!(last, Some(agent.principal.scopes.clone()));
     }
 
     #[tokio::test]

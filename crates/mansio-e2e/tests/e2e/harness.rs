@@ -85,6 +85,8 @@ fn local_credential_settings() -> CredentialSettings {
         recheck: Duration::from_secs(1),
         sweep: Duration::from_secs(1),
         follow: Duration::from_millis(1000),
+        last_seen_record: Duration::from_secs(1),
+        last_seen_retention: Duration::from_secs(3600),
     }
 }
 

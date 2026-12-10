@@ -67,9 +67,24 @@ fn timestamp(millis: i64) -> Result<Timestamp, ApiError> {
     })
 }
 
-/// The reason on an `expired` fact for a lease ended because its holder's
-/// credential was revoked or expired.
-const REVOKED: &str = "revoked";
+/// Why the leases of a holder are ended before they run out: the `reason` on
+/// each `expired` fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaseEnd {
+    /// The holder's credential was revoked or expired.
+    Revoked,
+    /// The holder was blocked.
+    Blocked,
+}
+
+impl LeaseEnd {
+    fn reason(self) -> &'static str {
+        match self {
+            LeaseEnd::Revoked => "revoked",
+            LeaseEnd::Blocked => "blocked",
+        }
+    }
+}
 
 /// One thing the timer has to do. The order is the order to do them in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1541,10 +1556,10 @@ impl Engine {
     }
 
     /// End every live lease `holder` has in a tenant, because its credential
-    /// was revoked or expired: each is recorded as `expired` with reason
-    /// `revoked`, and the item is retried after its backoff as for any other
-    /// expiry. A lease that has already run out is left to the timer. Returns
-    /// how many were ended.
+    /// was revoked or expired, or it was blocked: each is recorded as
+    /// `expired` with reason `revoked` or `blocked`, and the item is retried
+    /// after its backoff as for any other expiry. A lease that has already run
+    /// out is left to the timer. Returns how many were ended.
     ///
     /// # Errors
     ///
@@ -1555,6 +1570,7 @@ impl Engine {
         &self,
         tenant: &TenantId,
         holder: &Principal,
+        why: LeaseEnd,
     ) -> Result<usize, ApiError> {
         let mut held = self.lock(tenant).await?;
         let now = self.clock.now_millis();
@@ -1574,12 +1590,12 @@ impl Engine {
         let mut ended = 0;
         for (queue, id, _) in leases {
             match self
-                .expire(&mut held, tenant, &queue, &id, now, Some(REVOKED))
+                .expire(&mut held, tenant, &queue, &id, now, Some(why.reason()))
                 .await
             {
                 Ok(()) => ended += 1,
                 Err(error) => {
-                    warn!(%tenant, %queue, %id, ?error, "a revoked holder's lease could not be ended");
+                    warn!(%tenant, %queue, %id, ?error, ?why, "a lease could not be ended before it ran out");
                     if !held.loaded {
                         break;
                     }

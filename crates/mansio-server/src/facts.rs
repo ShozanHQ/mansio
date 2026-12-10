@@ -365,8 +365,11 @@ mod tests {
     #[test]
     fn a_principal_fact_names_the_principal_and_who_made_the_change() {
         let facts = Facts::new();
+        let id = mansio_core::PrincipalId::generate();
         let info = mansio_core::PrincipalInfo {
-            id: mansio_core::PrincipalId::generate(),
+            id,
+            issuer: mansio_core::Issuer::local(),
+            subject: id.into(),
             kind: "agent".parse().unwrap(),
             name: "builder-1".parse().unwrap(),
             tenant: "acme".parse().unwrap(),

@@ -194,6 +194,9 @@ async fn every_command_refuses_without_a_token_and_calls_nothing() -> anyhow::Re
         ],
         vec!["principals", "list"],
         vec!["principals", "revoke", "--id", id],
+        vec!["registry", "list"],
+        vec!["registry", "block", "--issuer", "local", "--subject", id],
+        vec!["registry", "unblock", "--issuer", "local", "--subject", id],
         vec![
             "webhooks",
             "create",
@@ -1345,6 +1348,9 @@ async fn the_mcp_server_lists_the_tools_and_pulls_and_acks_work_over_stdio() -> 
         "principals_list",
         "principals_revoke",
         "publish",
+        "registry_block",
+        "registry_list",
+        "registry_unblock",
         "webhooks_create",
         "webhooks_delete",
         "webhooks_list",
@@ -1595,5 +1601,159 @@ async fn the_mcp_server_does_not_start_without_a_token() -> anyhow::Result<()> {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("MANSIO_TOKEN"));
+    Ok(())
+}
+
+/// The principal with this subject in a `registry_list` answer, under the
+/// local issuer.
+fn registered(list: &Value, subject: &str) -> anyhow::Result<Value> {
+    let local = list["issuers"]
+        .as_array()
+        .context("issuers")?
+        .iter()
+        .find(|issuer| issuer["issuer"] == "local")
+        .context("the local issuer is listed")?;
+    local["principals"]
+        .as_array()
+        .context("principals")?
+        .iter()
+        .find(|principal| principal["subject"] == subject)
+        .cloned()
+        .with_context(|| format!("{subject} is not listed: {list}"))
+}
+
+/// The registry is listed, and a principal blocked and unblocked, with the
+/// same names and the same answers on HTTP, the CLI and MCP, and only by the
+/// admin.
+#[tokio::test]
+async fn the_registry_is_the_same_on_http_the_cli_and_mcp_and_only_the_admins() -> anyhow::Result<()>
+{
+    let target = Target::start().await?;
+    target.seed(&target.tenant, "facts.build").await?;
+    let agent = target
+        .issue(
+            "agent",
+            "registry-agent",
+            &json!([{"topic": "facts.build", "verbs": ["publish"]}]),
+            None,
+        )
+        .await?;
+    let subject = agent.principal["subject"]
+        .as_str()
+        .context("the principal has a subject")?
+        .to_owned();
+    assert_eq!(agent.principal["issuer"], "local");
+
+    let uri = format!("{}/v1/registry", target.base);
+    let (status, over_http) = target.authed(reqwest::Method::GET, &uri, None).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{over_http}");
+    let over_cli = one(&target, &target.token, &["registry", "list"]).await?;
+
+    let (base, admin, agent_token) = (
+        target.base.clone(),
+        target.token.clone(),
+        agent.token.clone(),
+    );
+    let binary = crate::cli_binary()?;
+    let block_args = json!({"issuer": "local", "subject": subject});
+    // The admin's MCP server is kept, to unblock with once the CLI has
+    // blocked.
+    let (over_mcp, mut mcp, refused_mcp) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut mcp = Mcp::start(&binary, &base, &admin)?;
+            let listed = mcp.call(1, "registry_list", json!({}))?;
+            let mut as_agent = Mcp::start(&binary, &base, &agent_token)?;
+            let refused = as_agent.call(1, "registry_list", json!({}))?;
+            as_agent.finish()?;
+            Ok((listed, mcp, refused))
+        })
+        .await??;
+    assert!(!over_mcp.0, "{}", over_mcp.1);
+    let over_mcp: Value = serde_json::from_str(&over_mcp.1)?;
+
+    let principal = registered(&over_http, &subject)?;
+    assert_eq!(registered(&over_cli, &subject)?, principal);
+    assert_eq!(registered(&over_mcp, &subject)?, principal);
+    let mut fields: Vec<&str> = principal
+        .as_object()
+        .context("an object")?
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "blocked",
+            "claims",
+            "created_at",
+            "display_name",
+            "expires_at",
+            "first_seen",
+            "id",
+            "issuer",
+            "kind",
+            "last_blocked",
+            "last_seen",
+            "scopes",
+            "subject",
+            "tenant",
+            "unblocked",
+        ]
+    );
+    assert_eq!(principal["issuer"], "local");
+    assert_eq!(principal["display_name"], "registry-agent");
+    assert_eq!(principal["claims"], json!({}));
+    assert_eq!(principal["blocked"], Value::Null);
+
+    // Only the admin.
+    let (status, body) = target
+        .call(reqwest::Method::GET, &uri, Some(&agent.token), None)
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    refused(&target, Some(&agent.token), &["registry", "list"], "403").await?;
+    let block_cli = [
+        "registry",
+        "block",
+        "--issuer",
+        "local",
+        "--subject",
+        &subject,
+    ];
+    refused(&target, Some(&agent.token), &block_cli, "403").await?;
+    assert!(refused_mcp.0, "{}", refused_mcp.1);
+    assert!(refused_mcp.1.contains("403"), "{}", refused_mcp.1);
+
+    // Blocked over the CLI: the next request is refused as blocked.
+    let blocked = one(&target, &target.token, &block_cli).await?;
+    assert_eq!(blocked["subject"], json!(subject));
+    assert_eq!(blocked["blocked"]["by"], "service:mansio");
+    assert!(blocked["blocked"]["at"].is_string());
+    let (status, body) = agent.publish("facts.build").await?;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|why| why.contains("blocked")),
+        "{body}"
+    );
+
+    // Unblocked over MCP: it works again.
+    let (again, status) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let again = mcp.call(2, "registry_unblock", block_args)?;
+        Ok((again, mcp.finish()?))
+    })
+    .await??;
+    assert!(status.success());
+    assert!(!again.0, "{}", again.1);
+    let again: Value = serde_json::from_str(&again.1)?;
+    assert_eq!(again["blocked"], Value::Null);
+    // The block stays in the record after the unblock.
+    assert_eq!(again["last_blocked"], blocked["blocked"]);
+    assert_eq!(again["unblocked"]["by"], "service:mansio");
+    assert_eq!(
+        agent.publish("facts.build").await?.0,
+        reqwest::StatusCode::CREATED
+    );
     Ok(())
 }

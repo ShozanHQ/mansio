@@ -388,6 +388,15 @@ impl Server {
                 "/v1/principals/{id}",
                 delete(principals_api::principals_revoke),
             )
+            .route("/v1/registry", get(principals_api::registry_list))
+            .route(
+                "/v1/registry/issuers/{issuer}/subjects/{subject}/block",
+                post(principals_api::registry_block),
+            )
+            .route(
+                "/v1/registry/issuers/{issuer}/subjects/{subject}/unblock",
+                post(principals_api::registry_unblock),
+            )
             .route(
                 "/v1/webhooks",
                 post(webhooks_api::webhooks_create).get(webhooks_api::webhooks_list),
@@ -579,6 +588,8 @@ async fn settings(
         credential_recheck_seconds: seconds(credentials.recheck),
         credential_sweep_seconds: seconds(credentials.sweep),
         credential_follow_millis: u64::try_from(credentials.follow.as_millis()).unwrap_or(u64::MAX),
+        last_seen_record_seconds: seconds(credentials.last_seen_record),
+        last_seen_retention_seconds: seconds(credentials.last_seen_retention),
         stream_poll_millis: u64::try_from(state.streams.poll.as_millis()).unwrap_or(u64::MAX),
         sse_keepalive_seconds: seconds(state.streams.sse_keepalive),
         shutdown_grace_seconds: seconds(state.streams.shutdown_grace),
@@ -1709,6 +1720,8 @@ mod tests {
             recheck: std::time::Duration::from_secs(30),
             sweep: std::time::Duration::from_secs(10),
             follow: std::time::Duration::from_millis(1000),
+            last_seen_record: std::time::Duration::from_secs(600),
+            last_seen_retention: std::time::Duration::from_secs(30 * 86_400),
         })
         .router();
 
