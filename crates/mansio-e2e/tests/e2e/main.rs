@@ -21,6 +21,7 @@ mod ordering;
 mod oversized;
 mod passes;
 mod receiver;
+mod registry;
 mod restart;
 #[cfg(unix)]
 mod runner;

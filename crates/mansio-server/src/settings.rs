@@ -275,6 +275,16 @@ pub struct CredentialSettings {
     /// The soonest the principals log is read again for a token the registry
     /// does not know (`MANSIO_CREDENTIAL_FOLLOW_MILLIS`).
     pub follow: Duration,
+    /// How often a principal's last request is written to the `seen` log
+    /// (`MANSIO_LAST_SEEN_RECORD_SECONDS`). The server shows it at once; the
+    /// log, which another server and a restart read, is at most this far
+    /// behind.
+    pub last_seen_record: Duration,
+    /// How long the `seen` log keeps a record
+    /// (`MANSIO_LAST_SEEN_RETENTION_SECONDS`). A principal's last seen is
+    /// written again once half of it has passed, so the log holds every
+    /// principal's last seen and stays about this long.
+    pub last_seen_retention: Duration,
 }
 
 impl Default for CredentialSettings {
@@ -284,6 +294,8 @@ impl Default for CredentialSettings {
             recheck: Duration::from_secs(30),
             sweep: Duration::from_secs(60),
             follow: Duration::from_millis(1000),
+            last_seen_record: Duration::from_secs(600),
+            last_seen_retention: Duration::from_secs(30 * 86_400),
         }
     }
 }
@@ -311,6 +323,18 @@ impl CredentialSettings {
         }
         if self.follow.is_zero() {
             return Err(invalid("MANSIO_CREDENTIAL_FOLLOW_MILLIS"));
+        }
+        if self.last_seen_record < one {
+            return Err(invalid("MANSIO_LAST_SEEN_RECORD_SECONDS"));
+        }
+        // Written again at half the window, by a sweep that may come up to a
+        // sweep late, and never sooner than the record interval.
+        let shortest = self.last_seen_record.max(self.sweep).saturating_mul(4);
+        if self.last_seen_retention < shortest {
+            return Err(SettingsError::Invalid {
+                name: "MANSIO_LAST_SEEN_RETENTION_SECONDS",
+                reason: "must be at least four times MANSIO_LAST_SEEN_RECORD_SECONDS and MANSIO_CREDENTIAL_SWEEP_SECONDS".to_owned(),
+            });
         }
         Ok(())
     }
@@ -764,6 +788,14 @@ impl Settings {
                 "MANSIO_CREDENTIAL_FOLLOW_MILLIS",
                 u64::try_from(credential_defaults.follow.as_millis()).unwrap_or(u64::MAX),
             )?),
+            last_seen_record: env.seconds(
+                "MANSIO_LAST_SEEN_RECORD_SECONDS",
+                credential_defaults.last_seen_record,
+            )?,
+            last_seen_retention: env.seconds(
+                "MANSIO_LAST_SEEN_RETENTION_SECONDS",
+                credential_defaults.last_seen_retention,
+            )?,
         };
         credentials.validate()?;
 
@@ -818,7 +850,11 @@ impl Settings {
         webhooks.validate()?;
 
         let broker = match env.string("MANSIO_BROKER", "iggy").as_str() {
-            "iggy" => Backend::Iggy(Self::iggy_config(&env, work.idempotency_window)?),
+            "iggy" => Backend::Iggy(Self::iggy_config(
+                &env,
+                work.idempotency_window,
+                credentials.last_seen_retention,
+            )?),
             "memory" => Backend::Memory,
             _ => {
                 return Err(SettingsError::Invalid {
@@ -1001,6 +1037,7 @@ impl Settings {
     fn iggy_config<F: Fn(&str) -> Option<String>>(
         env: &Env<F>,
         idempotency_window: Duration,
+        last_seen_retention: Duration,
     ) -> Result<IggyConfig, SettingsError> {
         let retention = |name: &'static str,
                          default: Option<Duration>|
@@ -1052,6 +1089,7 @@ impl Settings {
         }
         config.session_clients = clients;
         config.idempotency_expiry = idempotency_window;
+        config.seen_expiry = last_seen_retention;
         config.locate_window = env.parse("MANSIO_IGGY_LOCATE_WINDOW", DEFAULT_LOCATE_WINDOW)?;
         config.segment_size_bytes = env.parse("MANSIO_IGGY_SEGMENT_SIZE_BYTES", 0_u64)?;
         check_segment_size(config.segment_size_bytes).map_err(|reason| SettingsError::Invalid {
@@ -1489,6 +1527,15 @@ mod tests {
         assert_eq!(credentials.recheck, Duration::from_secs(30));
         assert_eq!(credentials.sweep, Duration::from_secs(60));
         assert_eq!(credentials.follow, Duration::from_millis(1000));
+        assert_eq!(credentials.last_seen_record, Duration::from_secs(600));
+        assert_eq!(
+            credentials.last_seen_retention,
+            Duration::from_secs(30 * 86_400)
+        );
+        assert_eq!(
+            credentials.last_seen_retention,
+            mansio_iggy::DEFAULT_SEEN_EXPIRY
+        );
         assert_eq!(credentials.validate(), Ok(()));
     }
 
@@ -1501,6 +1548,8 @@ mod tests {
             ("MANSIO_CREDENTIAL_RECHECK_SECONDS", "5"),
             ("MANSIO_CREDENTIAL_SWEEP_SECONDS", "7"),
             ("MANSIO_CREDENTIAL_FOLLOW_MILLIS", "250"),
+            ("MANSIO_LAST_SEEN_RECORD_SECONDS", "9"),
+            ("MANSIO_LAST_SEEN_RETENTION_SECONDS", "3600"),
         ])
         .unwrap();
         assert_eq!(
@@ -1510,8 +1559,24 @@ mod tests {
                 recheck: Duration::from_secs(5),
                 sweep: Duration::from_secs(7),
                 follow: Duration::from_millis(250),
+                last_seen_record: Duration::from_secs(9),
+                last_seen_retention: Duration::from_secs(3600),
             }
         );
+    }
+
+    #[test]
+    fn the_last_seen_retention_is_given_to_the_iggy_seen_log() {
+        let settings = settings(&[
+            ("MANSIO_TOKEN", "t"),
+            ("MANSIO_IGGY_PASSWORD", "p"),
+            ("MANSIO_LAST_SEEN_RETENTION_SECONDS", "7200"),
+        ])
+        .unwrap();
+        let Backend::Iggy(config) = settings.broker else {
+            panic!("the default broker is Iggy");
+        };
+        assert_eq!(config.seen_expiry, Duration::from_secs(7200));
     }
 
     #[test]
@@ -1521,6 +1586,8 @@ mod tests {
             ("MANSIO_CREDENTIAL_RECHECK_SECONDS", "0"),
             ("MANSIO_CREDENTIAL_SWEEP_SECONDS", "0"),
             ("MANSIO_CREDENTIAL_FOLLOW_MILLIS", "0"),
+            ("MANSIO_LAST_SEEN_RECORD_SECONDS", "0"),
+            ("MANSIO_LAST_SEEN_RETENTION_SECONDS", "2399"),
             ("MANSIO_CREDENTIAL_SWEEP_SECONDS", "often"),
         ] {
             let error = settings(&[

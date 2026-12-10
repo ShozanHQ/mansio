@@ -104,6 +104,16 @@ fn check_text(what: &'static str, s: &str, max: usize) -> Result<(), ParseError>
     Ok(())
 }
 
+/// Opaque text with a length cap: free text without white space, so that it
+/// reads the same in a path, a log line and JSON.
+fn check_opaque(what: &'static str, s: &str, max: usize) -> Result<(), ParseError> {
+    check_text(what, s, max)?;
+    if s.chars().any(char::is_whitespace) {
+        return Err(invalid(what, s, "must not contain white space"));
+    }
+    Ok(())
+}
+
 /// Define a string newtype checked by `$check(what, s)` on every construction.
 macro_rules! text_type {
     ($(#[$meta:meta])* $name:ident, $what:expr, $check:expr) => {
@@ -236,6 +246,41 @@ text_type!(
     "record id",
     |what, s: &str| check_text(what, s, 256)
 );
+text_type!(
+    /// Who vouches for a principal: the server itself ([`LOCAL_ISSUER`]) for
+    /// the principals the admin API issues. A principal is its issuer and its
+    /// subject together, never its subject alone.
+    Issuer,
+    "issuer",
+    |what, s: &str| check_opaque(what, s, 1024)
+);
+text_type!(
+    /// The name an issuer gives one entity: opaque, and never given to
+    /// another entity. Unique only within its issuer.
+    PrincipalSubject,
+    "subject",
+    |what, s: &str| check_opaque(what, s, 255)
+);
+
+/// The issuer of every principal the admin API issues, the same for the whole
+/// server.
+pub const LOCAL_ISSUER: &str = "local";
+
+impl Issuer {
+    /// The server's own issuer, [`LOCAL_ISSUER`].
+    #[must_use]
+    pub fn local() -> Self {
+        Self(LOCAL_ISSUER.to_owned())
+    }
+}
+
+impl From<PrincipalId> for PrincipalSubject {
+    /// The subject the local issuer gives a principal: its id, which the
+    /// server generated at random and never generates again.
+    fn from(id: PrincipalId) -> Self {
+        Self(id.to_string())
+    }
+}
 
 impl Segment {
     /// A segment from a name that is known to be valid, such as `work` in

@@ -78,16 +78,22 @@ pub enum SystemLog {
     /// let several servers share one broker without two of them serving the
     /// same tenant's work.
     Owners,
+    /// When each principal last made a request. Kept for a window and not
+    /// forever, so that it grows with how many principals are active and not
+    /// with how long the server has run: a server writes an idle principal's
+    /// last seen again before the window ends, so that it is not lost.
+    Seen,
 }
 
 impl SystemLog {
     /// Every log.
-    pub const ALL: [SystemLog; 5] = [
+    pub const ALL: [SystemLog; 6] = [
         SystemLog::Principals,
         SystemLog::Webhooks,
         SystemLog::Cursors,
         SystemLog::Idempotency,
         SystemLog::Owners,
+        SystemLog::Seen,
     ];
 
     /// The name of the log: the topic it lives in.
@@ -99,6 +105,7 @@ impl SystemLog {
             SystemLog::Cursors => "cursors",
             SystemLog::Idempotency => "idempotency",
             SystemLog::Owners => "owners",
+            SystemLog::Seen => "seen",
         }
     }
 }

@@ -25,7 +25,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tracing::{debug, info, warn};
 
 use crate::access::{Users, no_permissions, permissions};
-use crate::config::{Durability, DurabilityPolicy, IggyConfig, Retention};
+use crate::config::{Durability, DurabilityPolicy, IggyConfig, Retention, SEEN_SEGMENT_SIZE_BYTES};
 use crate::sessions::{Checkout, Lease, Session, Sessions};
 
 /// The Iggy stream that holds the server's own records. Its name is not a
@@ -143,6 +143,7 @@ pub struct IggyBroker {
     segment_size_bytes: u64,
     presence_segment_size_bytes: u64,
     idempotency_expiry: Duration,
+    seen_expiry: Duration,
     locate_window: u32,
     ensured: Ensured,
     /// The clients signed in with a principal's credential.
@@ -270,6 +271,7 @@ impl IggyBroker {
             segment_size_bytes: config.segment_size_bytes,
             presence_segment_size_bytes: config.presence_segment_size_bytes,
             idempotency_expiry: config.idempotency_expiry,
+            seen_expiry: config.seen_expiry,
             locate_window: config.locate_window,
             ensured: Ensured::default(),
             sessions,
@@ -642,17 +644,21 @@ impl IggyBroker {
             .get_or_try_init(|| async {
                 self.make_stream(SYSTEM_STREAM).await?;
                 for log in SystemLog::ALL {
-                    let options = match log {
-                        SystemLog::Idempotency => {
-                            idempotency_topic_options(self.idempotency_expiry)
+                    let (options, window) = match log {
+                        SystemLog::Idempotency => (
+                            idempotency_topic_options(self.idempotency_expiry),
+                            Some(self.idempotency_expiry),
+                        ),
+                        SystemLog::Seen => {
+                            (seen_topic_options(self.seen_expiry), Some(self.seen_expiry))
                         }
-                        _ => system_topic_options(),
+                        _ => (system_topic_options(), None),
                     };
                     let made = self
                         .make_topic(SYSTEM_STREAM, log.as_str(), &options)
                         .await?;
-                    if !made && log == SystemLog::Idempotency {
-                        self.align_expiry(SYSTEM_STREAM, log.as_str(), self.idempotency_expiry)
+                    if !made && let Some(window) = window {
+                        self.align_expiry(SYSTEM_STREAM, log.as_str(), window)
                             .await?;
                     }
                 }
@@ -811,6 +817,20 @@ fn system_topic_options() -> TopicCreateOptions {
 fn idempotency_topic_options(window: Duration) -> TopicCreateOptions {
     TopicCreateOptions {
         message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::from(window))),
+        ..system_topic_options()
+    }
+}
+
+/// How the log of when principals were last seen is created: the same as the
+/// other system logs, except that Iggy drops a record once `window` has
+/// passed, and its segments are small, so that the log (and a restart's read
+/// of it) stays about as long as the window and does not grow with time in
+/// service. The server writes an idle principal's last seen again before the
+/// window ends.
+fn seen_topic_options(window: Duration) -> TopicCreateOptions {
+    TopicCreateOptions {
+        message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::from(window))),
+        segment_size: Some(IggyByteSize::new(SEEN_SEGMENT_SIZE_BYTES)),
         ..system_topic_options()
     }
 }
@@ -1436,6 +1456,25 @@ mod tests {
             )))
         );
         assert_eq!(options.durability, IggyDurability::Persisted);
+    }
+
+    #[test]
+    fn the_seen_log_expires_and_rolls_small_segments() {
+        let options = seen_topic_options(Duration::from_secs(600));
+        assert_eq!(
+            options.message_expiry,
+            Some(IggyExpiry::ExpireDuration(IggyDuration::from(
+                Duration::from_secs(600)
+            )))
+        );
+        assert_eq!(
+            options.segment_size,
+            Some(IggyByteSize::new(SEEN_SEGMENT_SIZE_BYTES))
+        );
+        assert!(crate::config::check_segment_size(SEEN_SEGMENT_SIZE_BYTES).is_ok());
+        assert_eq!(options.durability, IggyDurability::Persisted);
+        assert_eq!(SystemLog::Seen.as_str(), "seen");
+        assert!(SystemLog::Seen.as_str().parse::<Topic>().is_err());
     }
 
     #[test]

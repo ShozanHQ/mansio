@@ -28,12 +28,15 @@ pub use envelope::{
 };
 pub use error::{BrokerError, EnvelopeError, ParseError, SinkError};
 pub use id::{
-    CausationId, ConsumerName, CorrelationId, EventId, EventType, IdempotencyKey, ItemId,
-    LeaseFingerprint, LeaseId, Principal, PrincipalId, PrincipalKind, PrincipalName, RecordId,
-    Segment, Source, Subject, TenantId, WebhookId,
+    CausationId, ConsumerName, CorrelationId, EventId, EventType, IdempotencyKey, Issuer, ItemId,
+    LOCAL_ISSUER, LeaseFingerprint, LeaseId, Principal, PrincipalId, PrincipalKind, PrincipalName,
+    PrincipalSubject, RecordId, Segment, Source, Subject, TenantId, WebhookId,
 };
 pub use memory::MemoryBroker;
-pub use principal::{PrincipalEvent, PrincipalFact, PrincipalInfo, RevokeReason};
+pub use principal::{
+    ChangedBy, PrincipalEvent, PrincipalFact, PrincipalInfo, RegisteredPrincipal, RegistryIssuer,
+    RevokeReason,
+};
 pub use sink::{NoSink, Sink};
 pub use topic::{Topic, TopicKind};
 pub use webhook::{
