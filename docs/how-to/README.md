@@ -34,6 +34,9 @@ that agents share.
 8. [Run Codex as a worker](run-codex-as-a-worker.md): `work run` starts a
    wrapper that runs Codex on each task and publishes the result under its own
    credential, with every durable publish recorded at a sink receiver first.
+9. [Run Gemini as a worker](run-gemini-as-a-worker.md): the same with Google's
+   Antigravity CLI, with what Gemini may touch set first, and a refused action
+   failing the job.
 
 Two pages support the rest:
 
