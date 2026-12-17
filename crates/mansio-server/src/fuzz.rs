@@ -86,7 +86,8 @@ fn envelope_body(bytes: &[u8], origin: Origin) -> bool {
     ) else {
         return false;
     };
-    build_envelope(bytes, &tenant, &topic, &principal, &now, origin).is_ok()
+    let who = crate::auth::Who::admin(principal);
+    build_envelope(bytes, &tenant, &topic, &who, &now, origin).is_ok()
 }
 
 fn body<T: DeserializeOwned>(bytes: &[u8]) -> bool {

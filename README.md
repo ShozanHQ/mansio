@@ -46,6 +46,8 @@ format, with extension attributes. Unknown attributes are refused.
   "topic": "work.builds",
   "principalkind": "agent",
   "principalname": "builder-1",
+  "principalissuer": "local",
+  "principalsubject": "0192f1c2-7d3e-4a4b-8c5d-6e7f8091a2b0",
   "correlationid": "run-42",
   "budget": "30 usd",
   "itemid": "item-7",
@@ -55,9 +57,9 @@ format, with extension attributes. Unknown attributes are refused.
 
 `specversion`, `id`, `source`, `type`, `tenant`, `topic`, `principalkind` and
 `principalname` are required. A producer sets `source`, `type` and whatever
-else it has; the server sets `tenant`, `topic`, `principalkind` and
-`principalname` from the URL and the credential, and refuses a request body
-that carries any of them. If `id` or `time` is missing the server fills it in.
+else it has; the server sets `tenant`, `topic`, `principalkind`,
+`principalname`, `principalissuer` and `principalsubject` from the URL and the
+credential, and refuses a request body that carries any of them. If `id` or `time` is missing the server fills it in.
 The full list of attributes and their rules is in
 [ARCHITECTURE.md](ARCHITECTURE.md#the-envelope).
 
@@ -676,6 +678,7 @@ curl -H "Authorization: Bearer $MANSIO_TOKEN" \
 curl -H "Authorization: Bearer $MANSIO_TOKEN" \
   http://127.0.0.1:7070/v1/tenants/acme/work/builds/items/<itemid>
 # 200 {"item_id":"<id>","state":"leased","attempt":1,...,"holder":"agent:builder-1",
+#      "holder_issuer":"local","holder_subject":"<subject>",
 #      "consumer":"worker-1","expires_at":"...","envelope":{...}}
 # 200 {"item_id":"<id>","state":"finished"}   acked or dead, and nothing more
 # 404 for an id the queue never held
@@ -691,7 +694,7 @@ another server answers 503.
 | `state` | The item is | Set only in this state |
 |---|---|---|
 | `claimable` | waiting for a consumer | none |
-| `leased` | held under a lease | `holder` (`kind:name`), `consumer`, `expires_at` |
+| `leased` | held under a lease | `holder` (`kind:name`, for reading), `holder_issuer` and `holder_subject` (the holder, as `registry_list` shows it), `consumer`, `expires_at` |
 | `backoff` | failed or expired and waiting out its backoff, released with a wait, or republished and not yet recorded as such | `claimable_at` |
 | `finished` | acked, or sent to `dead` | none: `work_show` only |
 
@@ -830,7 +833,8 @@ another server answers 503.
 The transitions are `mansio.work.claimed`, `.extended`, `.acked`, `.failed`,
 `.expired`, `.retried`, `.dead` and `.released` on `facts.work`, with the item id as `subject`, and
 `data` naming the queue, the message id, the attempt, and as they apply the
-lease, holder, consumer, expiry, reason, what happens next and when a released
+lease, holder (`holder`, with `holder_issuer` and `holder_subject`), consumer,
+expiry, reason, what happens next and when a released
 item is claimable again. The lease is a
 fingerprint (32 hex digits of a digest of the lease id) and never the id, which
 is the holder's proof: whoever can read `facts.work` can tell which lease a fact
@@ -1126,13 +1130,15 @@ curl -X POST -H "Authorization: Bearer $MANSIO_TOKEN" \
 ```
 
 A principal is its issuer and its subject: [docs/principals.md](docs/principals.md)
-says what they are, and shows a `registry_list` answer.
+says what they are, what a lease and an envelope carry of them, and shows a
+`registry_list` answer.
 
 The credential is in the answer to `principals_create` and nowhere else: mansio
 keeps no copy of it, and it is in no log, fact or record. Present it as
 `Authorization: Bearer <token>`. Who a request is from comes from the
 credential and from nothing in the request: the `principalkind` and
-`principalname` on what it publishes are the principal's. A kind and a name
+`principalname` on what it publishes are the principal's, and so are the
+`principalissuer` and `principalsubject` that identify it. A kind and a name
 name one principal in a tenant (409 otherwise), and `service:mansio`, the admin
 principal, and `service:mansio-engine` cannot be issued.
 

@@ -11,7 +11,8 @@ use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use mansio_core::{
-    Action, Caller, Credential, Grant, Principal, PrincipalId, TenantId, Topic, allows,
+    Action, Caller, Credential, Grant, Identity, Issuer, Principal, PrincipalId, TenantId, Topic,
+    allows,
 };
 use secrecy::{ExposeSecret, SecretString};
 use subtle::ConstantTimeEq;
@@ -20,40 +21,107 @@ use crate::app::AppState;
 use crate::error::ApiError;
 use crate::request_log::Seen;
 
+/// The subject of the bootstrap token under the local issuer. Every subject
+/// the server gives a principal is a random id, so none is ever this word.
+pub const ADMIN_SUBJECT: &str = "admin";
+
+/// Who acts: the issuer and subject that identify it, and the `kind:name`
+/// people read. Two with one name and different identities are two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    /// The `kind:name`, for reading. It decides nothing.
+    pub principal: Principal,
+    /// The issuer and subject. The server has none when it acts for nobody:
+    /// expiring a lease, republishing, surfacing an alert again.
+    pub identity: Option<Identity>,
+}
+
+impl Who {
+    /// A principal known by its issuer and subject.
+    #[must_use]
+    pub fn new(principal: Principal, identity: Identity) -> Self {
+        Self {
+            principal,
+            identity: Some(identity),
+        }
+    }
+
+    /// The holder of the bootstrap token: the local issuer's
+    /// [`ADMIN_SUBJECT`], read as `principal`.
+    #[must_use]
+    pub fn admin(principal: Principal) -> Self {
+        let identity = Identity {
+            issuer: Issuer::local(),
+            subject: admin_subject(),
+        };
+        Self::new(principal, identity)
+    }
+}
+
+/// In tests, `kind:name` read as a local principal whose subject is that
+/// text: one name, one identity.
+#[cfg(test)]
+impl std::str::FromStr for Who {
+    type Err = mansio_core::ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::new(
+            s.parse()?,
+            Identity::new(Issuer::local(), s.parse()?),
+        ))
+    }
+}
+
+#[expect(clippy::expect_used, reason = "a constant that a test parses")]
+fn admin_subject() -> mansio_core::PrincipalSubject {
+    ADMIN_SUBJECT
+        .parse()
+        .expect("ADMIN_SUBJECT is a valid subject")
+}
+
 /// The admin's credential.
 #[derive(Debug, Clone)]
 pub struct Auth {
     token: SecretString,
-    principal: Principal,
+    who: Who,
 }
 
 impl Auth {
     /// Accept `token`, and treat whoever presents it as `principal`.
     #[must_use]
     pub fn new(token: SecretString, principal: Principal) -> Self {
-        Self { token, principal }
+        Self {
+            token,
+            who: Who::admin(principal),
+        }
     }
 
     /// The principal the token stands for.
     #[must_use]
     pub fn principal(&self) -> &Principal {
-        &self.principal
+        &self.who.principal
     }
 
-    /// The principal for a presented token, if it is the right one. The
+    /// Who the token stands for.
+    #[must_use]
+    pub fn who(&self) -> &Who {
+        &self.who
+    }
+
+    /// Who a presented token stands for, if it is the right one. The
     /// comparison takes the same time wherever the tokens differ.
-    fn principal_for(&self, presented: &str) -> Option<&Principal> {
+    fn who_for(&self, presented: &str) -> Option<&Who> {
         let same = presented
             .as_bytes()
             .ct_eq(self.token.expose_secret().as_bytes());
-        bool::from(same).then_some(&self.principal)
+        bool::from(same).then_some(&self.who)
     }
 }
 
 /// Who is acting, and what that allows.
 #[derive(Debug, Clone)]
 pub struct Actor {
-    principal: Principal,
+    who: Who,
     access: Access,
 }
 
@@ -75,10 +143,10 @@ struct Scoped {
 }
 
 impl Actor {
-    /// The holder of the bootstrap token, acting as `principal`.
-    pub(crate) fn admin(principal: Principal) -> Self {
+    /// The holder of the bootstrap token, acting as `who`.
+    pub(crate) fn admin(who: Who) -> Self {
         Self {
-            principal,
+            who,
             access: Access::Admin,
         }
     }
@@ -86,14 +154,14 @@ impl Actor {
     /// The holder of a principal's credential.
     pub(crate) fn scoped(
         id: PrincipalId,
-        principal: Principal,
+        who: Who,
         tenant: TenantId,
         grants: Vec<Grant>,
         credential: Credential,
         expires_at: Option<i64>,
     ) -> Self {
         Self {
-            principal,
+            who,
             access: Access::Scoped(Arc::new(Scoped {
                 id,
                 tenant,
@@ -104,11 +172,18 @@ impl Actor {
         }
     }
 
-    /// The `kind:name` that stands for the actor on what it publishes and in
-    /// the leases it holds.
+    /// The `kind:name` people read on what the actor publishes and in the
+    /// leases it holds.
     #[must_use]
     pub fn principal(&self) -> &Principal {
-        &self.principal
+        &self.who.principal
+    }
+
+    /// The actor's issuer and subject with its `kind:name`: what its
+    /// envelopes are stamped with and its leases are held by.
+    #[must_use]
+    pub fn who(&self) -> &Who {
+        &self.who
     }
 
     /// Whether the actor is the admin.
@@ -209,8 +284,8 @@ impl FromRequestParts<Arc<AppState>> for Authenticated {
             .and_then(|value| value.to_str().ok())
             .and_then(bearer)
             .ok_or(ApiError::Unauthorized)?;
-        let actor = if let Some(principal) = state.auth.principal_for(presented) {
-            Actor::admin(principal.clone())
+        let actor = if let Some(who) = state.auth.who_for(presented) {
+            Actor::admin(who.clone())
         } else {
             state.credentials.authenticate(presented).await?
         };
@@ -235,9 +310,15 @@ mod tests {
     #[test]
     fn only_the_exact_token_is_accepted() {
         let auth = auth();
-        assert!(auth.principal_for("s3cret").is_some());
+        assert_eq!(
+            auth.who_for("s3cret").unwrap().identity,
+            Some(Identity::new(
+                Issuer::local(),
+                ADMIN_SUBJECT.parse().unwrap()
+            ))
+        );
         for wrong in ["", "s3cre", "s3crets", "S3CRET", "s3cret "] {
-            assert!(auth.principal_for(wrong).is_none(), "{wrong:?}");
+            assert!(auth.who_for(wrong).is_none(), "{wrong:?}");
         }
     }
 
@@ -263,9 +344,13 @@ mod tests {
                 Grant::new(pattern.parse().unwrap(), verbs.iter().copied()).unwrap()
             })
             .collect();
+        let id = PrincipalId::generate();
         Actor::scoped(
-            PrincipalId::generate(),
-            "agent:one".parse().unwrap(),
+            id,
+            Who::new(
+                "agent:one".parse().unwrap(),
+                Identity::new(Issuer::local(), id.into()),
+            ),
             "acme".parse().unwrap(),
             grants,
             Credential::new("tok3n"),
@@ -276,7 +361,7 @@ mod tests {
     #[test]
     fn the_admin_may_do_everything_and_a_credential_only_what_its_scopes_allow() {
         use mansio_core::Verb;
-        let admin = Actor::admin("service:mansio".parse().unwrap());
+        let admin = Actor::admin(Who::admin("service:mansio".parse().unwrap()));
         let tenant: TenantId = "acme".parse().unwrap();
         let other: TenantId = "other".parse().unwrap();
         let topic: Topic = "work.builds".parse().unwrap();

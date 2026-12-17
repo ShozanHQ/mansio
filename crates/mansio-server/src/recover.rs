@@ -271,6 +271,7 @@ fn lease_of(recorded: &[&Fact], prior: Option<&Lease>, now: i64) -> Option<Lease
         fingerprint: data.lease?,
         id: None,
         holder: data.holder.clone()?,
+        identity: data.holder_identity(),
         consumer: data.consumer.clone()?,
         expires_at: data
             .expires_at
