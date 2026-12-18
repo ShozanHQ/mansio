@@ -542,10 +542,12 @@ or not JSON is a JSON-RPC parse error and does not end the server.
 | `registry_list`, `registry_block`, `registry_unblock` | The registry of issuers and their principals, with the admin token. Block and unblock take `issuer` and `subject`. |
 | `webhooks_create`, `webhooks_list`, `webhooks_delete`, `webhooks_rotate` | Webhooks, with the admin token. `webhooks_create` takes `start`, `first` or `next`. |
 
-Configuration for [Claude Code](docs/mcp-claude-code.md) and
-[Codex](docs/mcp-codex.md), each with a first `work_pull` and `work_ack`, is in
-`docs/`. An agent should hold a credential of its own, with the scopes it needs
-and a short life (`principals create`), and not the admin token.
+Configuration for [Claude Code](docs/mcp-claude-code.md),
+[Codex](docs/mcp-codex.md) and
+[Gemini in the Antigravity CLI](docs/mcp-antigravity.md), each with a first
+`work_pull` and `work_ack`, is in `docs/`. An agent should hold a credential of
+its own, with the scopes it needs and a short life (`principals create`), and
+not the admin token.
 
 ## The HTTP API
 
