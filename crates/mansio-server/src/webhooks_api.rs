@@ -28,7 +28,7 @@ pub(crate) async fn webhooks_create(
     let request: CreateWebhook = parse_body(&read_body(&state, body)?)?;
     let created = state
         .webhooks
-        .create(actor.principal(), request)
+        .create(actor.who(), request)
         .await
         .map_err(|error| error.logged_in("webhooks_create"))?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -67,7 +67,7 @@ pub(crate) async fn webhooks_delete(
     let Path(id) = path.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let deleted = state
         .webhooks
-        .delete(actor.principal(), parse_part(&id)?)
+        .delete(actor.who(), parse_part(&id)?)
         .await
         .map_err(|error| error.logged_in("webhooks_delete"))?;
     Ok(Json(deleted))
@@ -85,7 +85,7 @@ pub(crate) async fn webhooks_rotate(
     let Path(id) = path.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let rotated = state
         .webhooks
-        .rotate(actor.principal(), parse_part(&id)?)
+        .rotate(actor.who(), parse_part(&id)?)
         .await
         .map_err(|error| error.logged_in("webhooks_rotate"))?;
     Ok(Json(rotated))

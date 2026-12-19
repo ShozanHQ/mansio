@@ -28,9 +28,9 @@ pub use envelope::{
 };
 pub use error::{BrokerError, EnvelopeError, ParseError, SinkError};
 pub use id::{
-    CausationId, ConsumerName, CorrelationId, EventId, EventType, IdempotencyKey, Issuer, ItemId,
-    LOCAL_ISSUER, LeaseFingerprint, LeaseId, Principal, PrincipalId, PrincipalKind, PrincipalName,
-    PrincipalSubject, RecordId, Segment, Source, Subject, TenantId, WebhookId,
+    CausationId, ConsumerName, CorrelationId, EventId, EventType, IdempotencyKey, Identity, Issuer,
+    ItemId, LOCAL_ISSUER, LeaseFingerprint, LeaseId, Principal, PrincipalId, PrincipalKind,
+    PrincipalName, PrincipalSubject, RecordId, Segment, Source, Subject, TenantId, WebhookId,
 };
 pub use memory::MemoryBroker;
 pub use principal::{

@@ -31,7 +31,7 @@ pub(crate) async fn principals_create(
     let request: CreatePrincipal = parse_body(&read_body(&state, body)?)?;
     let issued = state
         .credentials
-        .create(actor.principal(), request)
+        .create(actor.who(), request)
         .await
         .map_err(|error| error.logged_in("principals_create"))?;
     Ok((StatusCode::CREATED, Json(issued)))
@@ -71,7 +71,7 @@ pub(crate) async fn principals_revoke(
     let Path(id) = path.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let revoked = state
         .credentials
-        .revoke(actor.principal(), parse_part(&id)?, RevokeReason::Requested)
+        .revoke(actor.who(), parse_part(&id)?, RevokeReason::Requested)
         .await
         .map_err(|error| error.logged_in("principals_revoke"))?;
     Ok(Json(revoked))
@@ -109,7 +109,7 @@ pub(crate) async fn registry_block(
     let (issuer, subject) = parse_key(path)?;
     let blocked = state
         .credentials
-        .block(actor.principal(), issuer, subject)
+        .block(actor.who(), issuer, subject)
         .await
         .map_err(|error| error.logged_in("registry_block"))?;
     Ok(Json(blocked))
@@ -126,7 +126,7 @@ pub(crate) async fn registry_unblock(
     let (issuer, subject) = parse_key(path)?;
     let unblocked = state
         .credentials
-        .unblock(actor.principal(), issuer, subject)
+        .unblock(actor.who(), issuer, subject)
         .await
         .map_err(|error| error.logged_in("registry_unblock"))?;
     Ok(Json(unblocked))
