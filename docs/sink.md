@@ -33,7 +33,8 @@ and the receiver refuses to listen on an address that is not loopback.
 - Body: the envelope in CloudEvents 1.0 structured JSON, UTF-8, exactly the
   bytes the file sink writes for it, without the trailing newline. It always
   carries `specversion`, `id`, `source`, `type`, `tenant`, `topic`,
-  `principalkind` and `principalname`, and may carry `subject`, `time`, `data`,
+  `principalkind` and `principalname`, and may carry `principalissuer` and
+  `principalsubject`, `subject`, `time`, `data`,
   `itemid`, `attempt` and the other envelope attributes, `recordid`,
   `recordprevhash` and `recordhash` among them when a producer set them.
   Envelopes of ephemeral topics (`presence`) are never sent.

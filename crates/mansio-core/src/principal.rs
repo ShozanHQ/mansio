@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 use crate::access::Grant;
 use crate::envelope::Timestamp;
 use crate::id::{
-    Issuer, Principal, PrincipalId, PrincipalKind, PrincipalName, PrincipalSubject, TenantId,
+    Identity, Issuer, Principal, PrincipalId, PrincipalKind, PrincipalName, PrincipalSubject,
+    TenantId,
 };
 
 /// A principal as the API describes it and the registry records it.
@@ -40,11 +41,17 @@ pub struct PrincipalInfo {
 }
 
 impl PrincipalInfo {
-    /// The `kind:name` that stands for the principal on every envelope it
-    /// publishes and in every lease it holds.
+    /// The `kind:name` people read on every envelope the principal publishes
+    /// and in every lease it holds.
     #[must_use]
     pub fn principal(&self) -> Principal {
         Principal::new(self.kind.clone(), self.name.clone())
+    }
+
+    /// The issuer and subject that identify the principal.
+    #[must_use]
+    pub fn identity(&self) -> Identity {
+        Identity::new(self.issuer.clone(), self.subject.clone())
     }
 }
 
@@ -53,6 +60,12 @@ impl PrincipalInfo {
 pub struct ChangedBy {
     /// The principal behind the credential that asked, as `kind:name`.
     pub by: Principal,
+    /// Its issuer: `null` on a change from before changes carried it.
+    #[serde(default)]
+    pub by_issuer: Option<Issuer>,
+    /// Its subject.
+    #[serde(default)]
+    pub by_subject: Option<PrincipalSubject>,
     /// When.
     pub at: Timestamp,
 }

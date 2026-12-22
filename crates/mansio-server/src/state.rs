@@ -9,12 +9,13 @@ use std::ops::Bound;
 use std::time::Duration;
 
 use mansio_core::{
-    ConsumerName, Envelope, EventId, ItemId, LeaseFingerprint, LeaseId, Next, Principal, Segment,
-    Topic,
+    ConsumerName, Envelope, EventId, Identity, Issuer, ItemId, LeaseFingerprint, LeaseId, Next,
+    Principal, Segment, Topic,
 };
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
+use crate::auth::Who;
 use crate::error::ApiError;
 use crate::idempotency::Keys;
 
@@ -41,7 +42,12 @@ pub(crate) struct Lease {
     /// say it. A snapshot does not keep it either.
     #[serde(skip)]
     pub(crate) id: Option<Remembered>,
+    /// The holder's `kind:name`, for reading.
     pub(crate) holder: Principal,
+    /// The holder: its issuer and subject. A lease given before leases
+    /// carried them has none until its holder next extends it or pulls again.
+    #[serde(default)]
+    pub(crate) identity: Option<Identity>,
     pub(crate) consumer: ConsumerName,
     /// When the lease ends, in milliseconds since the Unix epoch. An extension
     /// moves it later.
@@ -50,6 +56,34 @@ pub(crate) struct Lease {
     /// longest a lease may run is counted from here, however often it is
     /// extended.
     pub(crate) claimed_at: i64,
+}
+
+impl Lease {
+    /// Whether `who` holds the lease: its issuer and subject are the lease's.
+    ///
+    /// A lease given before leases carried them has only a name. Every
+    /// principal was the local issuer's then and no two shared a name, so the
+    /// local principal of that name holds it, and one of any other issuer
+    /// never does.
+    /// The lease with `who`, who holds it, named as its holder: a lease from
+    /// before leases carried an issuer and subject gets them.
+    pub(crate) fn held_as(&self, who: &Who) -> Self {
+        Self {
+            holder: who.principal.clone(),
+            identity: who.identity.clone(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn is_held_by(&self, who: &Who) -> bool {
+        match (&self.identity, &who.identity) {
+            (Some(holder), Some(asking)) => holder == asking,
+            (None, Some(asking)) => {
+                asking.issuer == Issuer::local() && self.holder == who.principal
+            }
+            (_, None) => false,
+        }
+    }
 }
 
 /// What becomes of an item once the fact it owes is recorded.
@@ -307,7 +341,7 @@ impl Queue {
     /// costs no more than the broker write that a claim makes.
     pub(crate) fn held_by(
         &self,
-        holder: &Principal,
+        holder: &Who,
         consumer: &ConsumerName,
         now: i64,
     ) -> Option<(&ItemId, &Item, &Lease)> {
@@ -315,7 +349,7 @@ impl Queue {
             .iter()
             .filter_map(|(id, item)| match &item.phase {
                 Phase::Leased(lease)
-                    if lease.holder == *holder
+                    if lease.is_held_by(holder)
                         && lease.consumer == *consumer
                         && lease.expires_at > now =>
                 {
@@ -549,13 +583,13 @@ pub(crate) fn backoff(attempt: u32, base: Duration, cap: Duration) -> Duration {
         .map_or(cap, |wait| wait.min(cap))
 }
 
-/// Who says they hold a lease: the principal behind the credential, the
-/// consumer name it consumes under, and the lease id it was given. The three
-/// together are the holder.
+/// Who says they hold a lease: the principal behind the credential, known by
+/// its issuer and subject, the consumer name it consumes under, and the lease
+/// id it was given. The three together are the holder.
 #[derive(Debug, Clone, Copy)]
 pub struct Holder<'a> {
     /// The principal behind the credential.
-    pub principal: &'a Principal,
+    pub principal: &'a Who,
     /// The consumer name the lease was taken under.
     pub consumer: &'a ConsumerName,
     /// The lease id the holder was given.
@@ -586,7 +620,7 @@ pub(crate) fn held_lease<'a>(
             .as_bytes()
             .ct_eq(holder.lease_id.fingerprint().as_bytes()),
     );
-    if !same_lease || lease.holder != *holder.principal || lease.consumer != *holder.consumer {
+    if !same_lease || !lease.is_held_by(holder.principal) || lease.consumer != *holder.consumer {
         return Err(ApiError::Forbidden(
             "the item is claimed under a lease that is not yours".to_owned(),
         ));
@@ -664,6 +698,7 @@ mod tests {
             fingerprint: LeaseId::generate().fingerprint(),
             id: None,
             holder: "service:test".parse().unwrap(),
+            identity: None,
             consumer: "w".parse().unwrap(),
             expires_at: 10,
             claimed_at: 0,
@@ -739,13 +774,14 @@ mod tests {
 
     #[test]
     fn only_the_holder_of_a_live_lease_may_act() {
-        let holder: Principal = "agent:one".parse().unwrap();
+        let holder: Who = "agent:one".parse().unwrap();
         let consumer: ConsumerName = "w".parse().unwrap();
         let id = LeaseId::generate();
         let lease = Lease {
             fingerprint: id.fingerprint(),
             id: None,
-            holder: holder.clone(),
+            holder: holder.principal.clone(),
+            identity: holder.identity.clone(),
             consumer: consumer.clone(),
             expires_at: 1000,
             claimed_at: 0,
@@ -758,7 +794,7 @@ mod tests {
         };
         assert!(held_lease(&leased, who(&holder, &consumer, &id), 999).is_ok());
 
-        let other: Principal = "agent:two".parse().unwrap();
+        let other: Who = "agent:two".parse().unwrap();
         assert!(matches!(
             held_lease(&leased, who(&other, &consumer, &id), 999),
             Err(ApiError::Forbidden(_))
@@ -787,11 +823,48 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_lease_from_before_identities_is_held_by_the_local_principal_of_its_name() {
+        // As a snapshot kept a lease before leases carried an issuer and
+        // subject.
+        let lease: Lease = serde_json::from_value(serde_json::json!({
+            "fingerprint": LeaseId::generate().fingerprint(),
+            "holder": "agent:one",
+            "consumer": "w",
+            "expires_at": 1000,
+            "claimed_at": 0,
+        }))
+        .unwrap();
+        assert_eq!(lease.identity, None);
+        let local: Who = "agent:one".parse().unwrap();
+        assert!(lease.is_held_by(&local));
+        assert!(!lease.is_held_by(&"agent:two".parse().unwrap()));
+        let outside = Who::new(
+            local.principal.clone(),
+            Identity::new(
+                "https://id.example".parse().unwrap(),
+                "one".parse().unwrap(),
+            ),
+        );
+        assert!(!lease.is_held_by(&outside));
+
+        // Once it carries them, the name decides nothing.
+        let named = lease.held_as(&outside);
+        assert!(named.is_held_by(&outside));
+        assert!(!named.is_held_by(&local));
+        let nobody = Who {
+            principal: local.principal.clone(),
+            identity: None,
+        };
+        assert!(!lease.is_held_by(&nobody) && !named.is_held_by(&nobody));
+    }
+
     fn leased(expires_at: i64) -> Phase {
         Phase::Leased(Lease {
             fingerprint: LeaseId::generate().fingerprint(),
             id: None,
             holder: "service:test".parse().unwrap(),
+            identity: None,
             consumer: "w".parse().unwrap(),
             expires_at,
             claimed_at: 0,

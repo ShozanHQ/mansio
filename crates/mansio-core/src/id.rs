@@ -282,6 +282,31 @@ impl From<PrincipalId> for PrincipalSubject {
     }
 }
 
+/// An issuer and a subject together: what identifies a principal. Its
+/// `kind:name` is only for reading, and may be shared.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Identity {
+    /// Who vouches for the principal.
+    pub issuer: Issuer,
+    /// The issuer's name for the principal.
+    pub subject: PrincipalSubject,
+}
+
+impl Identity {
+    /// An identity from its two parts.
+    #[must_use]
+    pub fn new(issuer: Issuer, subject: PrincipalSubject) -> Self {
+        Self { issuer, subject }
+    }
+
+    /// The identity two optional fields give: both, or none when either is
+    /// missing, as in a record from before records carried them.
+    #[must_use]
+    pub fn of(issuer: Option<&Issuer>, subject: Option<&PrincipalSubject>) -> Option<Self> {
+        Some(Self::new(issuer?.clone(), subject?.clone()))
+    }
+}
+
 impl Segment {
     /// A segment from a name that is known to be valid, such as `work` in
     /// `facts.work`. The tests parse every name passed here.
