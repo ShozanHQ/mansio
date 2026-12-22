@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn the_mcp_guides_name_every_tool() {
-        for guide in ["mcp-claude-code.md", "mcp-codex.md"] {
+        for guide in ["mcp-claude-code.md", "mcp-codex.md", "mcp-antigravity.md"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../docs")
                 .join(guide);

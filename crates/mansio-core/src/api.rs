@@ -7,8 +7,8 @@ use crate::broker::Stored;
 use crate::credential::Credential;
 use crate::envelope::{Envelope, Timestamp};
 use crate::id::{
-    ConsumerName, EventType, ItemId, LeaseId, Principal, PrincipalKind, PrincipalName, Subject,
-    TenantId,
+    ConsumerName, EventType, Issuer, ItemId, LeaseId, Principal, PrincipalKind, PrincipalName,
+    PrincipalSubject, Subject, TenantId,
 };
 use crate::principal::{PrincipalInfo, RegistryIssuer};
 use crate::topic::Topic;
@@ -118,6 +118,14 @@ pub struct WorkItem {
     /// Who holds the lease. `leased` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<Principal>,
+    /// The holder's issuer, as `registry_list` shows it. With
+    /// `holder_subject` it is the holder; `holder` is its name for reading.
+    /// Absent for a lease from before leases carried them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_issuer: Option<Issuer>,
+    /// The holder's subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_subject: Option<PrincipalSubject>,
     /// The consumer name the lease was taken under. `leased` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<ConsumerName>,

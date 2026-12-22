@@ -1757,3 +1757,184 @@ async fn the_registry_is_the_same_on_http_the_cli_and_mcp_and_only_the_admins() 
     );
     Ok(())
 }
+
+/// Every `facts.work` fact that has a holder, and `work_show` of a leased
+/// item, name the holder's issuer and subject, the ones `registry_list` gives
+/// that principal, with the same names on HTTP, the CLI and MCP.
+#[tokio::test]
+async fn a_lease_names_its_holders_issuer_and_subject_on_http_the_cli_and_mcp() -> anyhow::Result<()>
+{
+    let target = Target::start().await?;
+    let (t, queue) = (target.tenant.clone(), "held");
+    target.seed_queue(queue).await?;
+    let agent = target
+        .issue(
+            "agent",
+            "pair-agent",
+            &json!([{"topic": "work.held", "verbs": ["claim"]}]),
+            None,
+        )
+        .await?;
+    let post = |item: String, what: &'static str, body: Value| {
+        let (target, token) = (&target, &agent.token);
+        async move {
+            let uri = target.tenant_uri(&format!("work/{queue}/items/{item}/{what}"));
+            let (status, answer) = target
+                .call(reqwest::Method::POST, &uri, Some(token), Some(&body))
+                .await?;
+            ensure!(
+                status == reqwest::StatusCode::OK,
+                "{what}: {status}: {answer}"
+            );
+            anyhow::Ok(())
+        }
+    };
+    let pull = || async {
+        let (status, claim) = agent.pull(queue).await?;
+        ensure!(status == reqwest::StatusCode::OK, "{status}: {claim}");
+        let item = claim["item"]["itemid"].as_str().context("itemid")?;
+        let held = json!({"lease_id": claim["lease_id"], "consumer": claim["consumer"]});
+        anyhow::Ok((item.to_owned(), held, claim))
+    };
+    let with_reason = |mut held: Value| {
+        held["reason"] = json!("not now");
+        held
+    };
+
+    // One item claimed, extended, released, claimed again and acked; one
+    // claimed and failed; one claimed and held.
+    let (first, held, claim) = pull().await?;
+    agent.extend(queue, &claim).await?;
+    post(first.clone(), "release", with_reason(held)).await?;
+    let (again, _, claim) = pull().await?;
+    assert_eq!(again, first);
+    agent.ack(queue, &claim).await?;
+    target.work_publish(queue, &job(1)).await?;
+    let (second, held, _) = pull().await?;
+    post(second, "fail", with_reason(held)).await?;
+    target.work_publish(queue, &job(2)).await?;
+    let (leased, _, _) = pull().await?;
+
+    // The registry says who the agent is.
+    let uri = format!("{}/v1/registry", target.base);
+    let (_, registry) = target.authed(reqwest::Method::GET, &uri, None).await?;
+    let subject = agent.principal["subject"].as_str().context("subject")?;
+    let known = registered(&registry, subject)?;
+    let (issuer, subject) = (known["issuer"].clone(), known["subject"].clone());
+    assert_eq!(issuer, "local");
+
+    // work_show and the facts, over HTTP.
+    let show_uri = target.tenant_uri(&format!("work/{queue}/items/{leased}"));
+    let (_, shown) = target.authed(reqwest::Method::GET, &show_uri, None).await?;
+    let polled = target.poll("facts.work", "offset=0&count=50").await?;
+    let over_http: Vec<Value> = polled
+        .messages
+        .iter()
+        .map(|message| serde_json::to_value(&message.envelope))
+        .collect::<Result<_, _>>()?;
+
+    // The same over the CLI.
+    let token = &target.token;
+    let show_args = [
+        "work", "show", "--tenant", &t, "--queue", queue, "--item", &leased,
+    ];
+    let shown_cli = one(&target, token, &show_args).await?;
+    let poll_args = [
+        "poll",
+        "--tenant",
+        &t,
+        "--topic",
+        "facts.work",
+        "--offset",
+        "0",
+        "--count",
+        "50",
+    ];
+    let over_cli = printed(&run(&target, Some(token), &poll_args).await?)?;
+
+    // And over MCP.
+    let (base, token_owned, binary) = (target.base.clone(), token.clone(), crate::cli_binary()?);
+    let show = json!({"tenant": t, "queue": queue, "item": leased});
+    let poll = json!({"tenant": t, "topic": "facts.work", "offset": 0, "count": 50});
+    let (shown_mcp, over_mcp) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut mcp = Mcp::start(&binary, &base, &token_owned)?;
+        let shown = mcp.call(1, "work_show", show)?;
+        let polled = mcp.call(2, "poll", poll)?;
+        mcp.finish()?;
+        Ok((shown, polled))
+    })
+    .await??;
+    assert!(
+        !shown_mcp.0 && !over_mcp.0,
+        "{} {}",
+        shown_mcp.1,
+        over_mcp.1
+    );
+    let shown_mcp: Value = serde_json::from_str(&shown_mcp.1)?;
+    let over_mcp: Vec<Value> = over_mcp
+        .1
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+
+    for shown in [&shown, &shown_cli, &shown_mcp] {
+        assert_eq!(shown["state"], "leased");
+        assert_eq!(shown["holder"], "agent:pair-agent");
+        assert_eq!(shown["holder_issuer"], issuer);
+        assert_eq!(shown["holder_subject"], subject);
+    }
+    assert_eq!(over_cli, over_http);
+    assert_eq!(over_mcp, over_http);
+    let mut seen = Vec::new();
+    for fact in &over_http {
+        let data = &fact["data"];
+        if data.get("holder").is_none() {
+            continue;
+        }
+        assert_eq!(data["holder"], "agent:pair-agent", "{fact}");
+        assert_eq!(data["holder_issuer"], issuer, "{fact}");
+        assert_eq!(data["holder_subject"], subject, "{fact}");
+        // The agent's own facts are stamped with the same pair.
+        assert_eq!(fact["principalissuer"], issuer, "{fact}");
+        assert_eq!(fact["principalsubject"], subject, "{fact}");
+        seen.push(
+            fact["type"]
+                .as_str()
+                .context("type")?
+                .replace("mansio.work.", ""),
+        );
+    }
+    assert_eq!(
+        seen,
+        [
+            "claimed", "extended", "released", "claimed", "acked", "claimed", "failed", "claimed"
+        ]
+    );
+
+    // A lease the server ends names its holder too: the engine's fact has no
+    // publisher pair, and the holder's is in its data.
+    let block = format!(
+        "{}/v1/registry/issuers/local/subjects/{}/block",
+        target.base,
+        subject.as_str().context("subject")?
+    );
+    let (status, blocked) = target.authed(reqwest::Method::POST, &block, None).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["blocked"]["by"], "service:mansio");
+    assert_eq!(blocked["blocked"]["by_issuer"], "local");
+    assert_eq!(blocked["blocked"]["by_subject"], "admin");
+    let polled = target.poll("facts.work", "offset=0&count=50").await?;
+    let expired = polled
+        .messages
+        .iter()
+        .map(|message| serde_json::to_value(&message.envelope))
+        .collect::<Result<Vec<Value>, _>>()?
+        .into_iter()
+        .find(|fact| fact["type"] == "mansio.work.expired")
+        .context("the lease was ended")?;
+    assert_eq!(expired["data"]["reason"], "blocked");
+    assert_eq!(expired["data"]["holder_issuer"], issuer);
+    assert_eq!(expired["data"]["holder_subject"], subject);
+    assert!(expired.get("principalissuer").is_none());
+    Ok(())
+}

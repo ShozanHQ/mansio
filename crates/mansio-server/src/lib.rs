@@ -55,7 +55,7 @@ mod webhooks_api;
 mod work_api;
 
 pub use app::{AppState, Parts, Server};
-pub use auth::{Actor, Auth, Authenticated};
+pub use auth::{ADMIN_SUBJECT, Actor, Auth, Authenticated, Who};
 pub use clock::{Clock, SystemClock};
 pub use credentials::Credentials;
 pub use cursors::Cursors;

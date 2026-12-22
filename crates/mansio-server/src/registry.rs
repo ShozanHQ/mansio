@@ -62,6 +62,10 @@ pub(crate) enum Entry {
         issuer: Issuer,
         subject: PrincipalSubject,
         by: Principal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_issuer: Option<Issuer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_subject: Option<PrincipalSubject>,
         at: Timestamp,
     },
     /// The principal was unblocked.
@@ -69,6 +73,10 @@ pub(crate) enum Entry {
         issuer: Issuer,
         subject: PrincipalSubject,
         by: Principal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_issuer: Option<Issuer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_subject: Option<PrincipalSubject>,
         at: Timestamp,
     },
     /// The principal made a request with its credential: in the `first_seen`
@@ -99,12 +107,20 @@ enum StoredEntry {
         issuer: Issuer,
         subject: PrincipalSubject,
         by: Principal,
+        #[serde(default)]
+        by_issuer: Option<Issuer>,
+        #[serde(default)]
+        by_subject: Option<PrincipalSubject>,
         at: Timestamp,
     },
     Unblocked {
         issuer: Issuer,
         subject: PrincipalSubject,
         by: Principal,
+        #[serde(default)]
+        by_issuer: Option<Issuer>,
+        #[serde(default)]
+        by_subject: Option<PrincipalSubject>,
         at: Timestamp,
     },
     Seen {
@@ -173,22 +189,30 @@ impl From<StoredEntry> for Entry {
                 issuer,
                 subject,
                 by,
+                by_issuer,
+                by_subject,
                 at,
             } => Entry::Blocked {
                 issuer,
                 subject,
                 by,
+                by_issuer,
+                by_subject,
                 at,
             },
             StoredEntry::Unblocked {
                 issuer,
                 subject,
                 by,
+                by_issuer,
+                by_subject,
                 at,
             } => Entry::Unblocked {
                 issuer,
                 subject,
                 by,
+                by_issuer,
+                by_subject,
                 at,
             },
             StoredEntry::Seen {
@@ -408,9 +432,16 @@ impl Registry {
                 issuer,
                 subject,
                 by,
+                by_issuer,
+                by_subject,
                 at,
             } => self.update(&(issuer, subject), |status| {
-                let change = ChangedBy { by, at };
+                let change = ChangedBy {
+                    by,
+                    by_issuer,
+                    by_subject,
+                    at,
+                };
                 status.last_blocked = Some(change.clone());
                 status.blocked = Some(change);
             }),
@@ -418,10 +449,17 @@ impl Registry {
                 issuer,
                 subject,
                 by,
+                by_issuer,
+                by_subject,
                 at,
             } => self.update(&(issuer, subject), |status| {
                 status.blocked = None;
-                status.unblocked = Some(ChangedBy { by, at });
+                status.unblocked = Some(ChangedBy {
+                    by,
+                    by_issuer,
+                    by_subject,
+                    at,
+                });
             }),
             // Not written to this log: one found here is read as a first seen.
             Entry::Seen {
@@ -739,12 +777,16 @@ mod tests {
                 issuer: principal.issuer.clone(),
                 subject: principal.subject.clone(),
                 by: admin(),
+                by_issuer: None,
+                by_subject: None,
                 at: at.clone(),
             },
             Entry::Unblocked {
                 issuer: principal.issuer.clone(),
                 subject: principal.subject.clone(),
                 by: admin(),
+                by_issuer: None,
+                by_subject: None,
                 at: at.clone(),
             },
             Entry::Seen {
@@ -930,6 +972,8 @@ mod tests {
             issuer: outside.issuer.clone(),
             subject: outside.subject.clone(),
             by: admin(),
+            by_issuer: None,
+            by_subject: None,
             at: "2026-10-26T12:02:00Z".parse().unwrap(),
         });
         assert!(registry.get(outside.id).unwrap().status.blocked.is_some());
@@ -976,6 +1020,8 @@ mod tests {
                 issuer: a.issuer.clone(),
                 subject: a.subject.clone(),
                 by: admin(),
+                by_issuer: None,
+                by_subject: None,
                 at: at("2026-10-26T12:10:00Z"),
             },
             Entry::Seen {
@@ -993,6 +1039,8 @@ mod tests {
             status.blocked,
             Some(ChangedBy {
                 by: admin(),
+                by_issuer: None,
+                by_subject: None,
                 at: at("2026-10-26T12:10:00Z")
             })
         );
@@ -1004,6 +1052,8 @@ mod tests {
             issuer: a.issuer.clone(),
             subject: a.subject.clone(),
             by: admin(),
+            by_issuer: None,
+            by_subject: None,
             at: at("2026-10-26T12:20:00Z"),
         });
         let listed = registry.by_key(&key).unwrap().registered();
@@ -1012,6 +1062,8 @@ mod tests {
             listed.last_blocked,
             Some(ChangedBy {
                 by: admin(),
+                by_issuer: None,
+                by_subject: None,
                 at: at("2026-10-26T12:10:00Z")
             })
         );

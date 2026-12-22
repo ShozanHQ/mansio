@@ -30,7 +30,7 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 
-use crate::auth::Actor;
+use crate::auth::{Actor, Who};
 use crate::clock::Clock;
 use crate::engine::{Engine, LeaseEnd};
 use crate::error::ApiError;
@@ -112,7 +112,7 @@ pub struct Credentials {
     /// How many records to read at a time when rebuilding the registry.
     page: u32,
     facts: Facts,
-    admin: Principal,
+    admin: Who,
     registry: Registry,
     loaded: OnceCell<()>,
     /// When the last attempt to load the registry failed, in milliseconds
@@ -189,7 +189,7 @@ impl Credentials {
         engine: Arc<Engine>,
         clock: Arc<dyn Clock>,
         settings: CredentialSettings,
-        admin: Principal,
+        admin: Who,
         page: u32,
     ) -> Self {
         Self {
@@ -661,7 +661,7 @@ impl Credentials {
         self.saw(&record, now).await;
         Ok(Actor::scoped(
             record.info.id,
-            record.info.principal(),
+            who(&record.info),
             record.info.tenant,
             record.info.scopes,
             credential,
@@ -688,7 +688,7 @@ impl Credentials {
         }
     }
 
-    fn engine_principal(&self) -> Principal {
+    fn engine_principal(&self) -> Who {
         self.facts.engine().clone()
     }
 
@@ -708,7 +708,7 @@ impl Credentials {
     /// fails.
     pub(crate) async fn create(
         &self,
-        by: &Principal,
+        by: &Who,
         request: CreatePrincipal,
     ) -> Result<Issued, ApiError> {
         self.load().await?;
@@ -725,7 +725,7 @@ impl Credentials {
             ));
         }
         let principal = Principal::new(kind.clone(), name.clone());
-        if principal == self.admin || principal.to_string() == ENGINE_PRINCIPAL {
+        if principal == self.admin.principal || principal.to_string() == ENGINE_PRINCIPAL {
             return Err(ApiError::BadRequest(format!(
                 "{principal} is a name mansio uses itself"
             )));
@@ -759,7 +759,7 @@ impl Credentials {
 
     async fn issue(
         &self,
-        by: &Principal,
+        by: &Who,
         info: &PrincipalInfo,
         ttl: Option<Duration>,
         now: i64,
@@ -853,7 +853,7 @@ impl Credentials {
     /// records the revocation and ends the leases, so nothing is changed here.
     pub(crate) async fn revoke(
         &self,
-        by: &Principal,
+        by: &Who,
         id: PrincipalId,
         reason: RevokeReason,
     ) -> Result<PrincipalInfo, ApiError> {
@@ -885,7 +885,7 @@ impl Credentials {
     async fn end_leases(&self, info: &PrincipalInfo, why: LeaseEnd) {
         match self
             .engine
-            .end_leases_of(&info.tenant, &info.principal(), why)
+            .end_leases_of(&info.tenant, &who(info), why)
             .await
         {
             Ok(ended) => {
@@ -921,7 +921,7 @@ impl Credentials {
     /// broker fails, in which case nothing has changed.
     pub(crate) async fn block(
         &self,
-        by: &Principal,
+        by: &Who,
         issuer: Issuer,
         subject: PrincipalSubject,
     ) -> Result<RegisteredPrincipal, ApiError> {
@@ -937,7 +937,9 @@ impl Credentials {
         let entry = Entry::Blocked {
             issuer,
             subject,
-            by: by.clone(),
+            by: by.principal.clone(),
+            by_issuer: by.identity.as_ref().map(|id| id.issuer.clone()),
+            by_subject: by.identity.as_ref().map(|id| id.subject.clone()),
             at,
         };
         self.change_grants(&found, &entry, &[], &found.info.scopes)
@@ -958,7 +960,7 @@ impl Credentials {
     /// As [`Credentials::block`], and 409 if it is not blocked.
     pub(crate) async fn unblock(
         &self,
-        by: &Principal,
+        by: &Who,
         issuer: Issuer,
         subject: PrincipalSubject,
     ) -> Result<RegisteredPrincipal, ApiError> {
@@ -974,7 +976,9 @@ impl Credentials {
         let entry = Entry::Unblocked {
             issuer,
             subject,
-            by: by.clone(),
+            by: by.principal.clone(),
+            by_issuer: by.identity.as_ref().map(|id| id.issuer.clone()),
+            by_subject: by.identity.as_ref().map(|id| id.subject.clone()),
             at,
         };
         self.change_grants(&found, &entry, &found.info.scopes, &[])
@@ -1035,7 +1039,7 @@ impl Credentials {
 
     /// Record a block or an unblock in the sink and on `facts.principal`. If
     /// that fails the change stands and the failure is logged.
-    async fn record_change(&self, event: PrincipalEvent, by: &Principal, info: &PrincipalInfo) {
+    async fn record_change(&self, event: PrincipalEvent, by: &Who, info: &PrincipalInfo) {
         let fact = PrincipalFact {
             principal: info.clone(),
             reason: None,
@@ -1140,7 +1144,7 @@ impl Credentials {
 
     /// Record the revocation in the sink and on `facts.principal`. If that
     /// fails the revocation stands and the failure is logged.
-    async fn record_revoked(&self, by: &Principal, info: &PrincipalInfo, reason: RevokeReason) {
+    async fn record_revoked(&self, by: &Who, info: &PrincipalInfo, reason: RevokeReason) {
         let fact = PrincipalFact {
             principal: info.clone(),
             reason: Some(reason),
@@ -1209,6 +1213,11 @@ impl Credentials {
             self.sweep().await;
         }
     }
+}
+
+/// Who a principal is when it acts: its name and its issuer and subject.
+fn who(info: &PrincipalInfo) -> Who {
+    Who::new(info.principal(), info.identity())
 }
 
 #[cfg(test)]
@@ -1458,8 +1467,8 @@ mod tests {
         }
     }
 
-    fn admin() -> Principal {
-        "service:mansio".parse().unwrap()
+    fn admin() -> Who {
+        Who::admin("service:mansio".parse().unwrap())
     }
 
     fn tenant() -> TenantId {
@@ -1886,7 +1895,7 @@ mod tests {
     }
 
     /// Publish an item to `work.builds` and have `holder` claim it.
-    async fn leased_to(rig: &Rig, holder: &Principal) {
+    async fn leased_to(rig: &Rig, holder: &Who) {
         let id = mansio_core::EventId::generate();
         let mut message = Envelope::new(
             id,
@@ -1894,7 +1903,7 @@ mod tests {
             "job.requested".parse().unwrap(),
             tenant(),
             Topic::Work("builds".parse().unwrap()),
-            admin(),
+            admin().principal,
         );
         message.item_id = Some(id.to_string().parse().unwrap());
         message.attempt = Some(1);
@@ -1945,8 +1954,8 @@ mod tests {
         let rig = Rig::new();
         let agent = rig.issue("agent", "builder-1", Some(5)).await.unwrap();
         let other = rig.issue("agent", "builder-2", Some(500)).await.unwrap();
-        leased_to(&rig, &agent.principal.principal()).await;
-        leased_to(&rig, &other.principal.principal()).await;
+        leased_to(&rig, &who(&agent.principal)).await;
+        leased_to(&rig, &who(&other.principal)).await;
 
         // Nothing is ended before the credential is.
         rig.credentials.sweep().await;
@@ -1964,7 +1973,7 @@ mod tests {
     async fn revoking_a_principal_ends_its_leases_and_a_credential_carries_its_expiry() {
         let rig = Rig::new();
         let agent = rig.issue("agent", "builder-1", Some(30)).await.unwrap();
-        leased_to(&rig, &agent.principal.principal()).await;
+        leased_to(&rig, &who(&agent.principal)).await;
         let actor = rig.credentials.authenticate(&token(&agent)).await.unwrap();
         assert_eq!(
             actor.expires_at(),
@@ -2629,7 +2638,7 @@ mod tests {
         let rig = Rig::new();
         let agent = rig.issue("agent", "builder-1", None).await.unwrap();
         let other = rig.issue("agent", "builder-2", None).await.unwrap();
-        leased_to(&rig, &agent.principal.principal()).await;
+        leased_to(&rig, &who(&agent.principal)).await;
         let (issuer, subject) = (
             agent.principal.issuer.clone(),
             agent.principal.subject.clone(),
@@ -2647,7 +2656,11 @@ mod tests {
             .await
             .unwrap();
         let by = blocked.blocked.clone().unwrap();
-        assert_eq!(by.by, admin());
+        assert_eq!(by.by, admin().principal);
+        assert_eq!(
+            mansio_core::Identity::of(by.by_issuer.as_ref(), by.by_subject.as_ref()),
+            admin().identity
+        );
         assert_eq!(by.at, timestamp(START).unwrap());
         let error = rig
             .credentials

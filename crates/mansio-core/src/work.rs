@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::Timestamp;
-use crate::id::{ConsumerName, EventId, LeaseFingerprint, Principal, Segment};
+use crate::id::{
+    ConsumerName, EventId, Identity, Issuer, LeaseFingerprint, Principal, PrincipalSubject, Segment,
+};
 
 /// A transition of a work item, recorded as an envelope on `facts.work` with
 /// the item id as its `subject`.
@@ -133,6 +135,14 @@ pub struct WorkFact {
     /// The principal holding the lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<Principal>,
+    /// The holder's issuer. With `holder_subject` it is the holder; `holder`
+    /// is its name for reading. Not set on a fact from before leases carried
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_issuer: Option<Issuer>,
+    /// The holder's subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_subject: Option<PrincipalSubject>,
     /// The consumer name the lease was taken under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<ConsumerName>,
@@ -168,6 +178,8 @@ impl WorkFact {
             attempt,
             lease: None,
             holder: None,
+            holder_issuer: None,
+            holder_subject: None,
             consumer: None,
             expires_at: None,
             reason: None,
@@ -175,6 +187,23 @@ impl WorkFact {
             retry_at: None,
             claimable_at: None,
         }
+    }
+}
+
+impl WorkFact {
+    /// The holder's issuer and subject, when the fact carries both.
+    #[must_use]
+    pub fn holder_identity(&self) -> Option<Identity> {
+        Identity::of(self.holder_issuer.as_ref(), self.holder_subject.as_ref())
+    }
+
+    /// Name the holder: its `kind:name`, and its issuer and subject when it
+    /// has them.
+    pub fn set_holder(&mut self, holder: Principal, identity: Option<Identity>) {
+        self.holder = Some(holder);
+        let (issuer, subject) = identity.map(|id| (id.issuer, id.subject)).unzip();
+        self.holder_issuer = issuer;
+        self.holder_subject = subject;
     }
 }
 
@@ -186,6 +215,13 @@ pub struct AlertFact {
     /// `acknowledged`: who.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledged_by: Option<Principal>,
+    /// `acknowledged`: the issuer of who did. Not set on a fact from before
+    /// facts carried it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_by_issuer: Option<Issuer>,
+    /// `acknowledged`: the subject of who did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_by_subject: Option<PrincipalSubject>,
     /// `acknowledged`: when.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledged_at: Option<Timestamp>,
