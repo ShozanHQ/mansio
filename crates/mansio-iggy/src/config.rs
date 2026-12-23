@@ -57,6 +57,15 @@ pub fn check_segment_size(bytes: u64) -> Result<(), &'static str> {
 /// The default expiry of the idempotency log: one day, the default window.
 pub const DEFAULT_IDEMPOTENCY_EXPIRY: Duration = Duration::from_secs(86_400);
 
+/// The default expiry of the log of when principals were last seen: thirty
+/// days, the server's default `MANSIO_LAST_SEEN_RETENTION_SECONDS`.
+pub const DEFAULT_SEEN_EXPIRY: Duration = Duration::from_secs(30 * 86_400);
+
+/// Default segment size of the log of when principals were last seen: Iggy
+/// trims a topic a whole rolled segment at a time, so a small one keeps the
+/// log close to its expiry. 16 MiB is about a hundred thousand records.
+pub const DEFAULT_SEEN_SEGMENT_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// How long Iggy keeps messages, per kind of topic. `None` keeps them
 /// forever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,10 +213,18 @@ pub struct IggyConfig {
     /// as `segment_size_bytes`. Presence is ephemeral, so it defaults to
     /// [`DEFAULT_PRESENCE_SEGMENT_SIZE_BYTES`]; zero leaves it to Iggy.
     pub presence_segment_size_bytes: u64,
+    /// The segment size of the log of when principals were last seen, in
+    /// bytes, with the same rules as `segment_size_bytes`. The log expires
+    /// after `seen_expiry` a whole rolled segment at a time, so it defaults to
+    /// [`DEFAULT_SEEN_SEGMENT_SIZE_BYTES`]; zero leaves it to Iggy.
+    pub seen_segment_size_bytes: u64,
     /// How long the log of idempotency keys keeps a record. Set it to the
     /// server's idempotency window: Iggy then drops records the server would
     /// skip anyway.
     pub idempotency_expiry: Duration,
+    /// How long the log of when principals were last seen keeps a record. Set
+    /// it to the server's `MANSIO_LAST_SEEN_RETENTION_SECONDS`.
+    pub seen_expiry: Duration,
 }
 
 impl IggyConfig {
@@ -232,7 +249,9 @@ impl IggyConfig {
             durability: DurabilityPolicy::default(),
             segment_size_bytes: 0,
             presence_segment_size_bytes: DEFAULT_PRESENCE_SEGMENT_SIZE_BYTES,
+            seen_segment_size_bytes: DEFAULT_SEEN_SEGMENT_SIZE_BYTES,
             idempotency_expiry: DEFAULT_IDEMPOTENCY_EXPIRY,
+            seen_expiry: DEFAULT_SEEN_EXPIRY,
         }
     }
 }
@@ -267,6 +286,8 @@ mod tests {
             check_segment_size(config.presence_segment_size_bytes),
             Ok(())
         );
+        assert_eq!(config.seen_segment_size_bytes, 16 * 1024 * 1024);
+        assert_eq!(check_segment_size(config.seen_segment_size_bytes), Ok(()));
     }
 
     #[test]

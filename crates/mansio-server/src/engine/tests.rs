@@ -40,7 +40,7 @@ fn queue() -> Segment {
     "builds".parse().unwrap()
 }
 
-fn agent(name: &str) -> Principal {
+fn agent(name: &str) -> Who {
     format!("agent:{name}").parse().unwrap()
 }
 
@@ -463,7 +463,7 @@ fn item_envelope(id: EventId, name: &str) -> Envelope {
         "job.requested".parse().unwrap(),
         tenant(),
         Topic::Work(queue()),
-        agent("planner"),
+        agent("planner").principal,
     );
     message.item_id = Some(id.to_string().parse().unwrap());
     message.attempt = Some(1);
@@ -505,7 +505,7 @@ async fn a_claim_hands_out_the_oldest_item_and_hides_it_from_everyone_else() {
     assert_eq!(claimed["lease"], one.lease_id.fingerprint().to_string());
     assert!(claimed.get("lease_id").is_none(), "the id is not recorded");
     assert_eq!(claimed["message_id"], one.item.id.to_string());
-    assert_eq!(facts[0].principal, agent("one"));
+    assert_eq!(facts[0].principal, agent("one").principal);
 }
 
 #[tokio::test]
@@ -602,7 +602,7 @@ async fn an_ack_by_the_holder_completes_the_item() {
 
     let acked = rig.ack("one", &item, &claim.lease_id).await.unwrap();
     assert_eq!(acked.envelope.event_type.as_str(), "mansio.work.acked");
-    assert_eq!(acked.envelope.principal, agent("one"));
+    assert_eq!(acked.envelope.principal, agent("one").principal);
     assert_eq!(acked.envelope.item_id, Some(item.clone()));
 
     rig.pass(100).await;
@@ -860,7 +860,7 @@ async fn publishing_work_through_the_generic_route_is_refused() {
         "job".parse().unwrap(),
         tenant(),
         Topic::Work(queue()),
-        agent("planner"),
+        agent("planner").principal,
     );
     for topic in ["work.builds", "facts.work", "facts.alert", "dead"] {
         message.topic = topic.parse().unwrap();
@@ -918,7 +918,7 @@ fn alert_envelope(id: EventId, at: i64) -> Envelope {
         "disk.full".parse().unwrap(),
         tenant(),
         Topic::Alerts,
-        agent("monitor"),
+        agent("monitor").principal,
     );
     alert.time = Some(Timestamp::from_unix_millis(at).unwrap());
     alert
@@ -955,7 +955,7 @@ async fn an_alert_is_acknowledged_once_and_the_ack_names_the_principal() {
         first.envelope.event_type.as_str(),
         "mansio.alert.acknowledged"
     );
-    assert_eq!(first.envelope.principal, agent("pat"));
+    assert_eq!(first.envelope.principal, agent("pat").principal);
     assert_eq!(
         first.envelope.subject.as_ref().unwrap().as_str(),
         alert.to_string()
@@ -963,6 +963,10 @@ async fn an_alert_is_acknowledged_once_and_the_ack_names_the_principal() {
     let fact = data(&first.envelope);
     assert_eq!(fact["alert_id"], alert.to_string());
     assert_eq!(fact["acknowledged_by"], "agent:pat");
+    let pat = agent("pat").identity.unwrap();
+    assert_eq!(fact["acknowledged_by_issuer"], pat.issuer.as_str());
+    assert_eq!(fact["acknowledged_by_subject"], pat.subject.as_str());
+    assert_eq!(first.envelope.identity, Some(pat));
     assert_eq!(
         fact["acknowledged_at"],
         Timestamp::from_unix_millis(START).unwrap().to_string()
@@ -1268,7 +1272,7 @@ async fn concurrent_publishes_reach_the_sink_in_the_order_they_reach_the_topic()
                 format!("t{n}").parse().unwrap(),
                 tenant(),
                 "facts.build".parse().unwrap(),
-                agent("one"),
+                agent("one").principal,
             );
             message.data = Some(Data::new(&json!({"n": n})).unwrap());
             engine.publish(message).await.unwrap();
@@ -1592,7 +1596,7 @@ async fn a_list_and_a_show_read_the_state_and_change_nothing() {
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].item_id, first);
     assert_eq!(page.items[0].state, WorkState::Leased);
-    assert_eq!(page.items[0].holder, Some(agent("one")));
+    assert_eq!(page.items[0].holder, Some(agent("one").principal));
     assert!(page.next.is_some());
     let shown = rig
         .engine
@@ -2050,7 +2054,7 @@ fn keyed(key: &str, topic: &str) -> Envelope {
         "build.finished".parse().unwrap(),
         tenant(),
         topic.parse().unwrap(),
-        agent("one"),
+        agent("one").principal,
     );
     message.idempotency_key = Some(key.parse().unwrap());
     message
@@ -2226,7 +2230,7 @@ async fn another_principal_never_gets_the_first_envelope() {
     let rig = Rig::new();
     let (first, _) = publish_keyed(&rig, "k", "facts.build").await;
     let mut other = keyed("k", "facts.build");
-    other.principal = agent("two");
+    other.principal = agent("two").principal;
     let error = rig.engine.publish_once(other).await.unwrap_err();
     assert!(matches!(error, ApiError::Conflict(_)), "{error:?}");
     let text = format!("{error:?}");
@@ -2291,7 +2295,7 @@ async fn the_holder_extends_its_lease_and_the_new_end_is_recorded() {
         extended.envelope.event_type.as_str(),
         "mansio.work.extended"
     );
-    assert_eq!(extended.envelope.principal, agent("one"));
+    assert_eq!(extended.envelope.principal, agent("one").principal);
     assert_eq!(extended.envelope.item_id, Some(item.clone()));
     assert_eq!(extended.envelope.attempt, Some(1));
     assert_eq!(ends_at(&extended.envelope), secs_after_start(15));
@@ -2400,7 +2404,7 @@ async fn ending_a_holders_leases_records_them_expired_as_revoked_and_retries_the
 
     let ended = rig
         .engine
-        .end_leases_of(&tenant(), &agent("gone"))
+        .end_leases_of(&tenant(), &agent("gone"), LeaseEnd::Revoked)
         .await
         .unwrap();
     assert_eq!(ended, 2);
@@ -2442,7 +2446,7 @@ async fn ending_a_holders_leases_records_them_expired_as_revoked_and_retries_the
     // Nothing is left to end.
     assert_eq!(
         rig.engine
-            .end_leases_of(&tenant(), &agent("gone"))
+            .end_leases_of(&tenant(), &agent("gone"), LeaseEnd::Revoked)
             .await
             .unwrap(),
         0
@@ -2457,7 +2461,7 @@ async fn a_lease_that_ran_out_is_left_to_the_timer_when_its_holder_is_revoked() 
     rig.clock.advance(Duration::from_secs(11));
     let ended = rig
         .engine
-        .end_leases_of(&tenant(), &agent("gone"))
+        .end_leases_of(&tenant(), &agent("gone"), LeaseEnd::Revoked)
         .await
         .unwrap();
     assert_eq!(ended, 0);
@@ -2905,7 +2909,8 @@ fn seed_idle_tenant(engine: &Engine, n: usize) {
             1 => Phase::Leased(Lease {
                 fingerprint: LeaseId::generate().fingerprint(),
                 id: None,
-                holder: agent("worker"),
+                holder: agent("worker").principal,
+                identity: agent("worker").identity,
                 consumer: consumer("w1"),
                 expires_at: far + i64::try_from(i).unwrap(),
                 claimed_at: START,
@@ -3957,4 +3962,225 @@ async fn a_restart_keeps_releases_their_waits_and_the_lease_after_one() {
     let claim = restored.pull("four").await.unwrap();
     assert_eq!(claim.item.item_id.as_ref(), Some(&third));
     assert_eq!(claim.item.attempt, Some(1));
+}
+
+/// A principal of an outside issuer, read as `agent:<name>`.
+fn outside(name: &str, issuer: &str, subject: &str) -> Who {
+    Who::new(
+        agent(name).principal,
+        mansio_core::Identity::new(issuer.parse().unwrap(), subject.parse().unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn two_principals_with_one_name_and_two_issuers_do_not_share_a_lease() {
+    let rig = Rig::new();
+    let first = outside("builder", "https://id.one.example", "agent/1");
+    let second = outside("builder", "https://id.two.example", "agent/1");
+    assert_eq!(first.principal, second.principal);
+    let worker = consumer("worker");
+    let pull = async |who: &Who| {
+        rig.engine
+            .work_pull(&tenant(), &queue(), who, &worker)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let item = rig.publish_item("one").await;
+    let other_item = rig.publish_item("two").await;
+    let claim = pull(&first).await;
+    assert_eq!(claim.item.item_id, Some(item.clone()));
+    // The same name and the same consumer name is not the same holder: the
+    // second is given an item of its own, not the first's lease.
+    let other_claim = pull(&second).await;
+    assert_eq!(other_claim.item.item_id, Some(other_item.clone()));
+    assert_eq!(pull(&first).await.lease_id, claim.lease_id);
+
+    // Neither can act under the other's lease, even with its lease id.
+    for (thief, item, lease_id) in [
+        (&second, &item, &claim.lease_id),
+        (&first, &other_item, &other_claim.lease_id),
+    ] {
+        let holder = Holder {
+            principal: thief,
+            consumer: &worker,
+            lease_id,
+        };
+        let engine = &rig.engine;
+        let (t, q) = (tenant(), queue());
+        for refused in [
+            engine.work_extend(&t, &q, item, holder, None, None).await,
+            engine.work_ack(&t, &q, item, holder).await,
+            engine.work_fail(&t, &q, item, holder, "no").await,
+            engine.work_release(&t, &q, item, holder, "no", None).await,
+        ] {
+            assert!(
+                matches!(refused, Err(ApiError::Forbidden(_))),
+                "{refused:?}"
+            );
+        }
+    }
+    assert_eq!(rig.transitions().await, ["claimed", "claimed"]);
+
+    // Every fact names its holder's issuer and subject beside the name.
+    let facts = rig.read(&Topic::facts_work()).await;
+    for (fact, who) in facts.iter().zip([&first, &second]) {
+        let identity = who.identity.as_ref().unwrap();
+        assert_eq!(fact.identity.as_ref(), Some(identity));
+        let fact = data(fact);
+        assert_eq!(fact["holder"], "agent:builder");
+        assert_eq!(fact["holder_issuer"], identity.issuer.as_str());
+        assert_eq!(fact["holder_subject"], identity.subject.as_str());
+    }
+
+    // Blocking one ends its lease and leaves the other's alone.
+    let ended = rig
+        .engine
+        .end_leases_of(&tenant(), &first, LeaseEnd::Blocked)
+        .await
+        .unwrap();
+    assert_eq!(ended, 1);
+    let shown = rig
+        .engine
+        .work_show(&tenant(), &queue(), &other_item)
+        .await
+        .unwrap();
+    assert_eq!(shown.state, WorkState::Leased);
+    assert_eq!(shown.holder, Some(second.principal.clone()));
+    let identity = second.identity.clone().unwrap();
+    assert_eq!(shown.holder_issuer, Some(identity.issuer));
+    assert_eq!(shown.holder_subject, Some(identity.subject));
+    rig.engine
+        .work_ack(
+            &tenant(),
+            &queue(),
+            &other_item,
+            Holder {
+                principal: &second,
+                consumer: &worker,
+                lease_id: &other_claim.lease_id,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// A `claimed` fact as a server wrote it before leases carried an issuer and
+/// subject: the holder is a name, and the envelope has no pair either.
+fn claimed_before_identities(item: &ItemId, message: &EventId, expires_at: i64) -> Envelope {
+    Envelope::from_json_value(json!({
+        "specversion": "1.0",
+        "id": EventId::generate().to_string(),
+        "source": "mansio",
+        "type": "mansio.work.claimed",
+        "subject": item.as_str(),
+        "time": timestamp(START).unwrap().as_str(),
+        "datacontenttype": "application/json",
+        "data": {
+            "queue": "builds",
+            "message_id": message.to_string(),
+            "attempt": 1,
+            "lease": LeaseId::generate().fingerprint().to_string(),
+            "holder": "agent:one",
+            "consumer": "worker",
+            "expires_at": timestamp(expires_at).unwrap().as_str(),
+        },
+        "tenant": "acme",
+        "topic": "facts.work",
+        "principalkind": "agent",
+        "principalname": "one",
+        "itemid": item.as_str(),
+        "attempt": 1,
+    }))
+    .unwrap()
+}
+
+async fn write_old_fact(rig: &Rig, fact: &Envelope) {
+    let broker = &rig.broker;
+    broker.ensure_topic(&tenant(), &fact.topic).await.unwrap();
+    broker.publish(&Caller::Admin, fact).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lease_held_at_the_upgrade_keeps_its_holder() {
+    let rig = Rig::new();
+    let item = rig.publish_item("job").await;
+    let message: EventId = item.as_str().parse().unwrap();
+    let old = claimed_before_identities(&item, &message, START + 10_000);
+    assert_eq!(old.identity, None);
+    write_old_fact(&rig, &old).await;
+
+    // The upgraded server reads the lease back with its holder's name.
+    let rig = rig.restart().await;
+    let shown = rig.engine.work_show(&tenant(), &queue(), &item).await;
+    let shown = shown.unwrap();
+    assert_eq!(shown.state, WorkState::Leased);
+    assert_eq!(shown.holder, Some(agent("one").principal));
+    assert_eq!(shown.holder_issuer, None);
+
+    // A principal of another issuer that reads as the same name does not
+    // hold it: it is given nothing, and ending its leases ends none.
+    let stranger = outside("one", "https://id.example", "agent/9");
+    let worker = consumer("worker");
+    let pulled = rig
+        .engine
+        .work_pull(&tenant(), &queue(), &stranger, &worker)
+        .await
+        .unwrap();
+    assert!(pulled.is_none());
+    let ended = rig
+        .engine
+        .end_leases_of(&tenant(), &stranger, LeaseEnd::Blocked)
+        .await
+        .unwrap();
+    assert_eq!(ended, 0);
+
+    // The local principal of that name does: it is given the lease again,
+    // now under its issuer and subject, and completes the item.
+    let claim = rig.pull_as("one", "worker").await.unwrap();
+    assert_eq!(claim.item.item_id, Some(item.clone()));
+    assert_eq!(claim.expires_at, timestamp(START + 10_000).unwrap());
+    let shown = rig.engine.work_show(&tenant(), &queue(), &item).await;
+    let identity = agent("one").identity.unwrap();
+    assert_eq!(shown.unwrap().holder_subject, Some(identity.subject));
+    assert!(matches!(
+        rig.engine
+            .work_ack(
+                &tenant(),
+                &queue(),
+                &item,
+                Holder {
+                    principal: &stranger,
+                    consumer: &worker,
+                    lease_id: &claim.lease_id,
+                },
+            )
+            .await,
+        Err(ApiError::Forbidden(_))
+    ));
+    rig.ack("one", &item, &claim.lease_id).await.unwrap();
+    assert_eq!(rig.transitions().await, ["claimed", "claimed", "acked"]);
+}
+
+#[tokio::test]
+async fn a_lease_held_at_the_upgrade_ends_with_its_holders_credential() {
+    let rig = Rig::new();
+    let item = rig.publish_item("job").await;
+    let message: EventId = item.as_str().parse().unwrap();
+    let old = claimed_before_identities(&item, &message, START + 10_000);
+    write_old_fact(&rig, &old).await;
+    let rig = rig.restart().await;
+
+    let ended = rig
+        .engine
+        .end_leases_of(&tenant(), &agent("one"), LeaseEnd::Revoked)
+        .await
+        .unwrap();
+    assert_eq!(ended, 1);
+    let facts = rig.read(&Topic::facts_work()).await;
+    let expired = data(facts.last().unwrap());
+    assert_eq!(expired["holder"], "agent:one");
+    assert_eq!(expired["reason"], "revoked");
+    assert!(expired.get("holder_issuer").is_none());
 }

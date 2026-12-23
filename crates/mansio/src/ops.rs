@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use mansio_core::api::{CreatePrincipal, CreateWebhook};
 use mansio_core::{
-    CausationId, ConsumerName, CorrelationId, EventId, EventType, Grant, IdempotencyKey, ItemId,
-    PrincipalId, PrincipalKind, PrincipalName, Segment, Source, StartPosition, Subject, TenantId,
-    Topic, WebhookId,
+    CausationId, ConsumerName, CorrelationId, EventId, EventType, Grant, IdempotencyKey, Issuer,
+    ItemId, PrincipalId, PrincipalKind, PrincipalName, PrincipalSubject, Segment, Source,
+    StartPosition, Subject, TenantId, Topic, WebhookId,
 };
 use reqwest::Method;
 use serde_json::value::RawValue;
@@ -62,6 +62,12 @@ pub enum Op {
     PrincipalsList,
     /// Withdraw a credential.
     PrincipalsRevoke,
+    /// List every issuer and its principals.
+    RegistryList,
+    /// Block a principal.
+    RegistryBlock,
+    /// Unblock a principal.
+    RegistryUnblock,
     /// Register a webhook.
     WebhooksCreate,
     /// List the webhooks.
@@ -210,7 +216,7 @@ const ENVELOPE: [Param; 6] = [
 
 impl Op {
     /// Every operation, in the order they are listed.
-    pub const ALL: [Op; 23] = [
+    pub const ALL: [Op; 26] = [
         Op::Publish,
         Op::Poll,
         Op::Watch,
@@ -228,6 +234,9 @@ impl Op {
         Op::PrincipalsCreate,
         Op::PrincipalsList,
         Op::PrincipalsRevoke,
+        Op::RegistryList,
+        Op::RegistryBlock,
+        Op::RegistryUnblock,
         Op::WebhooksCreate,
         Op::WebhooksList,
         Op::WebhooksDelete,
@@ -256,6 +265,9 @@ impl Op {
             Op::PrincipalsCreate => &["principals", "create"],
             Op::PrincipalsList => &["principals", "list"],
             Op::PrincipalsRevoke => &["principals", "revoke"],
+            Op::RegistryList => &["registry", "list"],
+            Op::RegistryBlock => &["registry", "block"],
+            Op::RegistryUnblock => &["registry", "unblock"],
             Op::WebhooksCreate => &["webhooks", "create"],
             Op::WebhooksList => &["webhooks", "list"],
             Op::WebhooksDelete => &["webhooks", "delete"],
@@ -328,6 +340,15 @@ impl Op {
                 "List the principals that have a credential, one JSON object per line. Admin only."
             }
             Op::PrincipalsRevoke => "Withdraw a principal's credential. Admin only.",
+            Op::RegistryList => {
+                "Print every issuer and its principals as one JSON object: each principal's issuer, subject, display name, claims, scopes, first and last seen, and who blocked or unblocked it and when. Admin only."
+            }
+            Op::RegistryBlock => {
+                "Block a principal, named by its issuer and subject: its next request is refused as blocked and its leases end. Prints the principal. Admin only."
+            }
+            Op::RegistryUnblock => {
+                "Unblock a principal, named by its issuer and subject: its credential works again. Prints the principal. Admin only."
+            }
             Op::WebhooksCreate => {
                 "Deliver the envelopes of a topic, signed, to a URL, from the topic's first message or, with --start next, from the next one published. The signing secret is printed this once. A URL that names a loopback, link-local or private address is refused at delivery unless the server allows it. Admin only."
             }
@@ -532,6 +553,15 @@ impl Op {
                 "Only this tenant's principals.",
             )],
             Op::PrincipalsRevoke => vec![required("id", Kind::Text, "The principal's id.")],
+            Op::RegistryList => Vec::new(),
+            Op::RegistryBlock | Op::RegistryUnblock => vec![
+                required(
+                    "issuer",
+                    Kind::Text,
+                    "The principal's issuer: local for a principal principals create made.",
+                ),
+                required("subject", Kind::Text, "The principal's subject."),
+            ],
             Op::WebhooksCreate => vec![
                 TENANT,
                 TOPIC,
@@ -1165,6 +1195,39 @@ pub async fn run(
                 .await?;
             Ok(vec![answered(reply, "principals_revoke")?])
         }
+        Op::RegistryList => {
+            let reply = client
+                .call(Method::GET, &["v1", "registry"], &[], None, Replay::Safe)
+                .await?;
+            Ok(vec![answered(reply, "registry_list")?])
+        }
+        Op::RegistryBlock | Op::RegistryUnblock => {
+            let issuer: Issuer = args.parse("issuer")?;
+            let subject: PrincipalSubject = args.parse("subject")?;
+            let (verb, name) = if op == Op::RegistryBlock {
+                ("block", "registry_block")
+            } else {
+                ("unblock", "registry_unblock")
+            };
+            let reply = client
+                .call(
+                    Method::POST,
+                    &[
+                        "v1",
+                        "registry",
+                        "issuers",
+                        issuer.as_str(),
+                        "subjects",
+                        subject.as_str(),
+                        verb,
+                    ],
+                    &[],
+                    None,
+                    Replay::Unsafe,
+                )
+                .await?;
+            Ok(vec![answered(reply, name)?])
+        }
         Op::WebhooksCreate => {
             let request = CreateWebhook {
                 tenant: args.parse("tenant")?,
@@ -1368,6 +1431,9 @@ mod tests {
                 "principals_create",
                 "principals_list",
                 "principals_revoke",
+                "registry_list",
+                "registry_block",
+                "registry_unblock",
                 "webhooks_create",
                 "webhooks_list",
                 "webhooks_delete",

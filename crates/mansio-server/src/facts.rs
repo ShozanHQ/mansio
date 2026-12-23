@@ -5,11 +5,12 @@ use std::str::FromStr;
 
 use mansio_core::{
     AlertEvent, AlertFact, CausationId, Data, DataContentType, Envelope, EventId, EventType,
-    ItemId, Principal, PrincipalEvent, PrincipalFact, Segment, Source, Subject, TenantId,
-    Timestamp, Topic, WebhookChange, WebhookEvent, WebhookFact, WorkEvent, WorkFact,
+    ItemId, PrincipalEvent, PrincipalFact, Segment, Source, Subject, TenantId, Timestamp, Topic,
+    WebhookChange, WebhookEvent, WebhookFact, WorkEvent, WorkFact,
 };
 use tracing::error;
 
+use crate::auth::Who;
 use crate::error::ApiError;
 
 /// A value the engine writes itself must parse; if it does not, that is a
@@ -49,7 +50,7 @@ const WEBHOOK_FAILED_SALT: u128 = 0x6d61_6e73_696f_2d77_6562_686f_6f6b_2166;
 #[derive(Debug)]
 pub(crate) struct Facts {
     source: Source,
-    engine: Principal,
+    engine: Who,
 }
 
 impl Facts {
@@ -57,14 +58,18 @@ impl Facts {
     pub(crate) fn new() -> Self {
         Self {
             source: SOURCE.parse().expect("SOURCE is a valid source"),
-            engine: ENGINE_PRINCIPAL
-                .parse()
-                .expect("ENGINE_PRINCIPAL is a valid principal"),
+            engine: Who {
+                principal: ENGINE_PRINCIPAL
+                    .parse()
+                    .expect("ENGINE_PRINCIPAL is a valid principal"),
+                identity: None,
+            },
         }
     }
 
-    /// The principal for transitions nobody asked for.
-    pub(crate) fn engine(&self) -> &Principal {
+    /// Who makes the transitions nobody asked for: the engine, which has a
+    /// name and no issuer or subject.
+    pub(crate) fn engine(&self) -> &Who {
         &self.engine
     }
 
@@ -73,7 +78,7 @@ impl Facts {
         tenant: &TenantId,
         topic: Topic,
         event_type: &str,
-        principal: &Principal,
+        by: &Who,
         at: i64,
         subject: &str,
     ) -> Result<Envelope, ApiError> {
@@ -83,8 +88,9 @@ impl Facts {
             own::<EventType>("event type", event_type)?,
             tenant.clone(),
             topic,
-            principal.clone(),
+            by.principal.clone(),
         );
+        envelope.identity.clone_from(&by.identity);
         envelope.subject = Some(own::<Subject>("subject", subject)?);
         envelope.time = Some(time(at)?);
         envelope.datacontenttype = Some(DataContentType::Json);
@@ -98,7 +104,7 @@ impl Facts {
         &self,
         tenant: &TenantId,
         event: WorkEvent,
-        principal: &Principal,
+        by: &Who,
         at: i64,
         item: &ItemId,
         data: &WorkFact,
@@ -111,7 +117,7 @@ impl Facts {
             tenant,
             Topic::facts_work(),
             event.event_type(),
-            principal,
+            by,
             at,
             item.as_str(),
         )?;
@@ -159,7 +165,7 @@ impl Facts {
         &self,
         tenant: &TenantId,
         event: AlertEvent,
-        principal: &Principal,
+        by: &Who,
         at: i64,
         data: &AlertFact,
     ) -> Result<Envelope, ApiError> {
@@ -171,7 +177,7 @@ impl Facts {
             tenant,
             Topic::facts_alert(),
             event.event_type(),
-            principal,
+            by,
             at,
             &data.alert_id.to_string(),
         )?;
@@ -185,7 +191,7 @@ impl Facts {
     pub(crate) fn principal(
         &self,
         event: PrincipalEvent,
-        by: &Principal,
+        by: &Who,
         at: i64,
         data: &PrincipalFact,
     ) -> Result<Envelope, ApiError> {
@@ -248,7 +254,7 @@ impl Facts {
         &self,
         tenant: &TenantId,
         event: WebhookEvent,
-        by: &Principal,
+        by: &Who,
         at: i64,
         data: &WebhookChange,
     ) -> Result<Envelope, ApiError> {
@@ -275,7 +281,8 @@ impl Facts {
         next.id = EventId::generate();
         next.time = Some(time(at)?);
         next.causation_id = Some(own::<CausationId>("causation id", &current.id.to_string())?);
-        next.principal = self.engine.clone();
+        next.principal = self.engine.principal.clone();
+        next.identity = None;
         next.record = None;
         next.attempt = Some(current.attempt.unwrap_or(1).saturating_add(1));
         Ok(next)
@@ -289,7 +296,8 @@ impl Facts {
         dead.time = Some(time(at)?);
         dead.topic = Topic::Dead;
         dead.causation_id = Some(own::<CausationId>("causation id", &current.id.to_string())?);
-        dead.principal = self.engine.clone();
+        dead.principal = self.engine.principal.clone();
+        dead.identity = None;
         dead.record = None;
         Ok(dead)
     }
@@ -323,7 +331,8 @@ mod tests {
     #[test]
     fn the_constants_parse() {
         let facts = Facts::new();
-        assert_eq!(facts.engine().to_string(), ENGINE_PRINCIPAL);
+        assert_eq!(facts.engine().principal.to_string(), ENGINE_PRINCIPAL);
+        assert_eq!(facts.engine().identity, None);
     }
 
     #[test]
@@ -365,8 +374,11 @@ mod tests {
     #[test]
     fn a_principal_fact_names_the_principal_and_who_made_the_change() {
         let facts = Facts::new();
+        let id = mansio_core::PrincipalId::generate();
         let info = mansio_core::PrincipalInfo {
-            id: mansio_core::PrincipalId::generate(),
+            id,
+            issuer: mansio_core::Issuer::local(),
+            subject: id.into(),
             kind: "agent".parse().unwrap(),
             name: "builder-1".parse().unwrap(),
             tenant: "acme".parse().unwrap(),
@@ -377,7 +389,7 @@ mod tests {
             created_at: "2026-10-26T12:00:00Z".parse().unwrap(),
             expires_at: None,
         };
-        let by: Principal = "service:mansio".parse().unwrap();
+        let by = Who::admin("service:mansio".parse().unwrap());
         let data = PrincipalFact {
             principal: info.clone(),
             reason: None,
@@ -389,7 +401,8 @@ mod tests {
         assert_eq!(fact.tenant, info.tenant);
         assert_eq!(fact.event_type.as_str(), "mansio.principal.created");
         assert_eq!(fact.subject.as_ref().unwrap().as_str(), info.id.to_string());
-        assert_eq!(fact.principal, by);
+        assert_eq!(fact.principal, by.principal);
+        assert_eq!(fact.identity, by.identity);
         let back: PrincipalFact = fact.data.unwrap().parse().unwrap();
         assert_eq!(back, data);
     }
@@ -498,7 +511,7 @@ mod tests {
         let item: ItemId = "item-1".parse().unwrap();
         let data = WorkFact::new("builds".parse().unwrap(), EventId::generate(), 2);
         let tenant: TenantId = "acme".parse().unwrap();
-        let principal: Principal = "agent:one".parse().unwrap();
+        let principal: Who = "agent:one".parse().unwrap();
         let fact = facts
             .work(&tenant, WorkEvent::Claimed, &principal, 0, &item, &data)
             .unwrap();
@@ -507,7 +520,8 @@ mod tests {
         assert_eq!(fact.subject.as_ref().unwrap().as_str(), "item-1");
         assert_eq!(fact.item_id, Some(item));
         assert_eq!(fact.attempt, Some(2));
-        assert_eq!(fact.principal, principal);
+        assert_eq!(fact.principal, principal.principal);
+        assert_eq!(fact.identity, principal.identity);
         assert_eq!(fact.time.unwrap().as_str(), "1970-01-01T00:00:00Z");
     }
 }

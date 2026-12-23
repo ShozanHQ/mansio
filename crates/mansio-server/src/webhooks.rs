@@ -50,8 +50,8 @@ use std::time::Duration;
 use mansio_core::api::{CreateWebhook, WebhookCreated, WebhookRotated};
 use mansio_core::webhook::{CONTENT_TYPE, SIGNATURE_HEADER, sign_many};
 use mansio_core::{
-    Broker, BrokerError, Caller, Principal, StartPosition, Stored, SystemLog, TenantId, Timestamp,
-    Topic, Webhook, WebhookChange, WebhookError, WebhookEvent, WebhookFact, WebhookId, WebhookInfo,
+    Broker, BrokerError, Caller, StartPosition, Stored, SystemLog, TenantId, Timestamp, Topic,
+    Webhook, WebhookChange, WebhookError, WebhookEvent, WebhookFact, WebhookId, WebhookInfo,
     WebhookSecret, WebhookStatus,
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::auth::Who;
 use crate::clock::Clock;
 use crate::cursors::{Cursor, Cursors};
 use crate::destination;
@@ -834,7 +835,7 @@ impl Webhooks {
     /// Record the change to a webhook in the sink and on `facts.webhook`.
     async fn record_change(
         &self,
-        by: &Principal,
+        by: &Who,
         event: WebhookEvent,
         webhook: &Webhook,
         start: Option<StartPosition>,
@@ -871,7 +872,7 @@ impl Webhooks {
     /// is made then.
     pub(crate) async fn create(
         &self,
-        by: &Principal,
+        by: &Who,
         request: CreateWebhook,
     ) -> Result<WebhookCreated, ApiError> {
         self.load().await?;
@@ -985,7 +986,7 @@ impl Webhooks {
     ///
     /// Returns 404 if there is no such webhook, and 502 or 503 if the
     /// registry cannot be written, in which case the webhook stays.
-    pub(crate) async fn delete(&self, by: &Principal, id: WebhookId) -> Result<Webhook, ApiError> {
+    pub(crate) async fn delete(&self, by: &Who, id: WebhookId) -> Result<Webhook, ApiError> {
         self.load().await?;
         let found = self
             .registry()
@@ -1018,11 +1019,7 @@ impl Webhooks {
     ///
     /// Returns 404 if there is no such webhook, and 502 or 503 if the
     /// registry cannot be written, in which case the secret stays.
-    pub(crate) async fn rotate(
-        &self,
-        by: &Principal,
-        id: WebhookId,
-    ) -> Result<WebhookRotated, ApiError> {
+    pub(crate) async fn rotate(&self, by: &Who, id: WebhookId) -> Result<WebhookRotated, ApiError> {
         self.load().await?;
         let _rotating = self.rotating.lock().await;
         let found = self
@@ -1285,8 +1282,8 @@ mod tests {
         }
     }
 
-    fn admin() -> Principal {
-        "service:admin".parse().unwrap()
+    fn admin() -> Who {
+        Who::admin("service:admin".parse().unwrap())
     }
 
     fn a_request(url: &str) -> CreateWebhook {
@@ -1324,7 +1321,7 @@ mod tests {
                 "t".parse().unwrap(),
                 tenant.clone(),
                 topic.clone(),
-                admin(),
+                admin().principal,
             );
             rig.broker.publish(&Caller::Admin, &envelope).await.unwrap();
         }

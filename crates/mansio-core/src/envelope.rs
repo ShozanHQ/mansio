@@ -18,8 +18,9 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::error::{EnvelopeError, ParseError};
 use crate::id::{
-    CausationId, CorrelationId, EventId, EventType, IdempotencyKey, ItemId, Principal,
-    PrincipalKind, PrincipalName, RecordId, Source, Subject, TenantId, check_token,
+    CausationId, CorrelationId, EventId, EventType, IdempotencyKey, Identity, Issuer, ItemId,
+    Principal, PrincipalKind, PrincipalName, PrincipalSubject, RecordId, Source, Subject, TenantId,
+    check_token,
 };
 use crate::topic::Topic;
 
@@ -481,6 +482,10 @@ pub struct Envelope {
     pub topic: Topic,
     /// Who published it, taken from the credential and never from a request.
     pub principal: Principal,
+    /// The publisher's issuer and subject, taken from the credential. An
+    /// envelope the server publishes for nobody, or one from before envelopes
+    /// carried them, has none.
+    pub identity: Option<Identity>,
     /// The chain of work this belongs to.
     pub correlation_id: Option<CorrelationId>,
     /// The event that caused this one.
@@ -523,6 +528,7 @@ impl Envelope {
             tenant,
             topic,
             principal,
+            identity: None,
             correlation_id: None,
             causation_id: None,
             idempotency_key: None,
@@ -613,6 +619,10 @@ struct Wire {
     principalkind: PrincipalKind,
     principalname: PrincipalName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    principalissuer: Option<Issuer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    principalsubject: Option<PrincipalSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     correlationid: Option<CorrelationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     causationid: Option<CausationId>,
@@ -653,6 +663,15 @@ impl TryFrom<Wire> for Envelope {
                 ));
             }
         };
+        let identity = match (wire.principalissuer, wire.principalsubject) {
+            (Some(issuer), Some(subject)) => Some(Identity::new(issuer, subject)),
+            (None, None) => None,
+            _ => {
+                return Err(EnvelopeError::Inconsistent(
+                    "principalissuer and principalsubject are set together or not at all",
+                ));
+            }
+        };
         let envelope = Envelope {
             id: wire.id,
             source: wire.source,
@@ -664,6 +683,7 @@ impl TryFrom<Wire> for Envelope {
             tenant: wire.tenant,
             topic: wire.topic,
             principal: Principal::new(wire.principalkind, wire.principalname),
+            identity,
             correlation_id: wire.correlationid,
             causation_id: wire.causationid,
             idempotency_key: wire.idempotencykey,
@@ -689,6 +709,10 @@ impl From<Envelope> for Wire {
             ),
             None => (None, None, None),
         };
+        let (principalissuer, principalsubject) = match envelope.identity {
+            Some(identity) => (Some(identity.issuer), Some(identity.subject)),
+            None => (None, None),
+        };
         Wire {
             specversion: SpecVersion,
             id: envelope.id,
@@ -702,6 +726,8 @@ impl From<Envelope> for Wire {
             topic: envelope.topic,
             principalkind: envelope.principal.kind,
             principalname: envelope.principal.name,
+            principalissuer,
+            principalsubject,
             correlationid: envelope.correlation_id,
             causationid: envelope.causation_id,
             idempotencykey: envelope.idempotency_key,
@@ -907,6 +933,31 @@ mod tests {
             let mut value = full();
             value.as_object_mut().unwrap().remove(name);
             let error = Envelope::from_json_value(value).unwrap_err().to_string();
+            assert!(error.contains("together"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_publishers_issuer_and_subject_come_together_or_not_at_all() {
+        // An envelope from before envelopes carried them reads, with none.
+        let before = Envelope::from_json_value(full()).unwrap();
+        assert_eq!(before.identity, None);
+        assert_eq!(before.to_json_value().unwrap(), full());
+
+        let mut value = full();
+        value["principalissuer"] = json!("https://id.example");
+        value["principalsubject"] = json!("agent/7f3d");
+        let envelope = Envelope::from_json_value(value.clone()).unwrap();
+        let identity = envelope.identity.clone().unwrap();
+        assert_eq!(identity.issuer.as_str(), "https://id.example");
+        assert_eq!(identity.subject.as_str(), "agent/7f3d");
+        assert_eq!(envelope.principal.to_string(), "agent:builder-1");
+        assert_eq!(envelope.to_json_value().unwrap(), value);
+
+        for name in ["principalissuer", "principalsubject"] {
+            let mut one = value.clone();
+            one.as_object_mut().unwrap().remove(name);
+            let error = Envelope::from_json_value(one).unwrap_err().to_string();
             assert!(error.contains("together"), "{name}: {error}");
         }
     }

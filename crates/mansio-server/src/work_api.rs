@@ -25,7 +25,7 @@ use crate::error::ApiError;
 /// Who the request says holds the lease.
 fn holder<'a>(actor: &'a Actor, consumer: &'a ConsumerName, lease_id: &'a LeaseId) -> Holder<'a> {
     Holder {
-        principal: actor.principal(),
+        principal: actor.who(),
         consumer,
         lease_id,
     }
@@ -50,14 +50,7 @@ pub(crate) async fn work_publish(
     actor.authorize(Action::Send, &tenant, &topic)?;
     let body = read_body(&state, body)?;
     let now = state.engine.now()?;
-    let envelope = build_envelope(
-        &body,
-        &tenant,
-        &topic,
-        actor.principal(),
-        &now,
-        Origin::WorkItem,
-    )?;
+    let envelope = build_envelope(&body, &tenant, &topic, actor.who(), &now, Origin::WorkItem)?;
     let published = state
         .engine
         .work_publish(envelope)
@@ -96,7 +89,7 @@ pub(crate) async fn work_pull(
     }
     let claimed = state
         .engine
-        .work_pull(&tenant, &queue, actor.principal(), &request.consumer)
+        .work_pull(&tenant, &queue, actor.who(), &request.consumer)
         .await
         .map_err(|error| error.logged(&tenant, &Topic::Work(queue.clone())))?;
     Ok(match claimed {
@@ -364,7 +357,7 @@ pub(crate) async fn alerts_publish(
         &body,
         &tenant,
         &Topic::Alerts,
-        actor.principal(),
+        actor.who(),
         &now,
         Origin::Message,
     )?;
@@ -394,7 +387,7 @@ pub(crate) async fn alerts_ack(
     actor.authorize(Action::Ack, &tenant, &Topic::Alerts)?;
     let published = state
         .engine
-        .alerts_ack(&tenant, alert, actor.principal())
+        .alerts_ack(&tenant, alert, actor.who())
         .await
         .map_err(|error| error.logged(&tenant, &Topic::facts_alert()))?;
     Ok(Json(published))

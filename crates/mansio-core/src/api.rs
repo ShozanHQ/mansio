@@ -7,10 +7,10 @@ use crate::broker::Stored;
 use crate::credential::Credential;
 use crate::envelope::{Envelope, Timestamp};
 use crate::id::{
-    ConsumerName, EventType, ItemId, LeaseId, Principal, PrincipalKind, PrincipalName, Subject,
-    TenantId,
+    ConsumerName, EventType, Issuer, ItemId, LeaseId, Principal, PrincipalKind, PrincipalName,
+    PrincipalSubject, Subject, TenantId,
 };
-use crate::principal::PrincipalInfo;
+use crate::principal::{PrincipalInfo, RegistryIssuer};
 use crate::topic::Topic;
 use crate::webhook::{StartPosition, WebhookInfo, WebhookSecret};
 
@@ -118,6 +118,14 @@ pub struct WorkItem {
     /// Who holds the lease. `leased` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<Principal>,
+    /// The holder's issuer, as `registry_list` shows it. With
+    /// `holder_subject` it is the holder; `holder` is its name for reading.
+    /// Absent for a lease from before leases carried them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_issuer: Option<Issuer>,
+    /// The holder's subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_subject: Option<PrincipalSubject>,
     /// The consumer name the lease was taken under. `leased` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer: Option<ConsumerName>,
@@ -233,6 +241,14 @@ pub struct Issued {
 pub struct Principals {
     /// The principals that have a credential, oldest first.
     pub principals: Vec<PrincipalInfo>,
+}
+
+/// The answer to `registry_list`: every issuer the server knows, the local
+/// one first, each with its principals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegistryList {
+    /// The issuers.
+    pub issuers: Vec<RegistryIssuer>,
 }
 
 /// Where a named consumer stands on a topic: the answer to `consumers_get`
@@ -379,6 +395,12 @@ pub struct EffectiveSettings {
     /// `MANSIO_CREDENTIAL_FOLLOW_MILLIS`: the soonest the principals log is
     /// read again for a token the registry does not know.
     pub credential_follow_millis: u64,
+    /// `MANSIO_LAST_SEEN_RECORD_SECONDS`: how often a principal's last
+    /// request is written to the `seen` log.
+    pub last_seen_record_seconds: u64,
+    /// `MANSIO_LAST_SEEN_RETENTION_SECONDS`: how long the `seen` log keeps a
+    /// record.
+    pub last_seen_retention_seconds: u64,
     /// `MANSIO_STREAM_POLL_MILLIS`: how often a stream or a webhook looks
     /// for new messages.
     pub stream_poll_millis: u64,

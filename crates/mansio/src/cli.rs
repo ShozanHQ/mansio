@@ -21,7 +21,7 @@ pub enum Chosen {
 }
 
 /// The groups of commands, in the order they are listed.
-const GROUPS: [(&str, &str); 5] = [
+const GROUPS: [(&str, &str); 6] = [
     (
         "work",
         "Work items: publish, claim, extend, complete and fail them.",
@@ -30,6 +30,10 @@ const GROUPS: [(&str, &str); 5] = [
     (
         "principals",
         "Credentials: issue, list and withdraw them. Admin only.",
+    ),
+    (
+        "registry",
+        "The registry: every issuer and its principals, and blocking them. Admin only.",
     ),
     (
         "webhooks",
@@ -497,6 +501,7 @@ mod tests {
             "work",
             "alerts",
             "principals",
+            "registry",
             "webhooks",
             "consumers",
             "mcp",

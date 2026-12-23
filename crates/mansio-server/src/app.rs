@@ -15,8 +15,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use mansio_core::api::{EffectiveSettings, Polled, Published};
 use mansio_core::{
-    Action, Broker, Data, Envelope, EventId, NoSink, ParseError, Principal, Sink, TenantId,
-    Timestamp, Topic,
+    Action, Broker, Data, Envelope, EventId, NoSink, ParseError, Sink, TenantId, Timestamp, Topic,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,7 +25,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::auth::{Auth, Authenticated};
+use crate::auth::{Auth, Authenticated, Who};
 use crate::clock::{Clock, SystemClock};
 use crate::consumers_api;
 use crate::credentials::Credentials;
@@ -48,7 +47,14 @@ use crate::work_api;
 
 /// Attributes the server sets itself, from the path and the credential. A
 /// body that carries one is refused.
-const SERVER_SET: [&str; 4] = ["tenant", "topic", "principalkind", "principalname"];
+const SERVER_SET: [&str; 6] = [
+    "tenant",
+    "topic",
+    "principalkind",
+    "principalname",
+    "principalissuer",
+    "principalsubject",
+];
 
 /// Attributes `work_publish` sets itself: the item is named by the id of its
 /// first message, and starts at attempt 1.
@@ -293,7 +299,7 @@ impl Server {
             Arc::clone(&engine),
             Arc::clone(&self.clock),
             self.credentials,
-            self.auth.principal().clone(),
+            self.auth.who().clone(),
             self.limits.poll_max_count,
         ));
         let cursors = Arc::new(Cursors::new(
@@ -387,6 +393,15 @@ impl Server {
             .route(
                 "/v1/principals/{id}",
                 delete(principals_api::principals_revoke),
+            )
+            .route("/v1/registry", get(principals_api::registry_list))
+            .route(
+                "/v1/registry/issuers/{issuer}/subjects/{subject}/block",
+                post(principals_api::registry_block),
+            )
+            .route(
+                "/v1/registry/issuers/{issuer}/subjects/{subject}/unblock",
+                post(principals_api::registry_unblock),
             )
             .route(
                 "/v1/webhooks",
@@ -579,6 +594,8 @@ async fn settings(
         credential_recheck_seconds: seconds(credentials.recheck),
         credential_sweep_seconds: seconds(credentials.sweep),
         credential_follow_millis: u64::try_from(credentials.follow.as_millis()).unwrap_or(u64::MAX),
+        last_seen_record_seconds: seconds(credentials.last_seen_record),
+        last_seen_retention_seconds: seconds(credentials.last_seen_retention),
         stream_poll_millis: u64::try_from(state.streams.poll.as_millis()).unwrap_or(u64::MAX),
         sse_keepalive_seconds: seconds(state.streams.sse_keepalive),
         shutdown_grace_seconds: seconds(state.streams.shutdown_grace),
@@ -656,7 +673,7 @@ pub(crate) fn build_envelope(
     body: &[u8],
     tenant: &TenantId,
     topic: &Topic,
-    principal: &Principal,
+    by: &Who,
     now: &Timestamp,
     origin: Origin,
 ) -> Result<Envelope, ApiError> {
@@ -705,12 +722,22 @@ pub(crate) fn build_envelope(
     attributes.insert("topic".to_owned(), topic.to_string().into());
     attributes.insert(
         "principalkind".to_owned(),
-        principal.kind.to_string().into(),
+        by.principal.kind.to_string().into(),
     );
     attributes.insert(
         "principalname".to_owned(),
-        principal.name.to_string().into(),
+        by.principal.name.to_string().into(),
     );
+    if let Some(identity) = &by.identity {
+        attributes.insert(
+            "principalissuer".to_owned(),
+            identity.issuer.to_string().into(),
+        );
+        attributes.insert(
+            "principalsubject".to_owned(),
+            identity.subject.to_string().into(),
+        );
+    }
 
     // `data` is read again from the body as text, so its numbers are kept
     // exactly as sent; the attributes above have already turned them into
@@ -738,14 +765,7 @@ async fn publish(
     actor.authorize(Action::Send, &tenant, &topic)?;
     let body = read_body(&state, body)?;
     let now = state.engine.now()?;
-    let envelope = build_envelope(
-        &body,
-        &tenant,
-        &topic,
-        actor.principal(),
-        &now,
-        Origin::Message,
-    )?;
+    let envelope = build_envelope(&body, &tenant, &topic, actor.who(), &now, Origin::Message)?;
     let (published, repeat) = state
         .engine
         .publish_once(envelope)
@@ -1709,6 +1729,8 @@ mod tests {
             recheck: std::time::Duration::from_secs(30),
             sweep: std::time::Duration::from_secs(10),
             follow: std::time::Duration::from_millis(1000),
+            last_seen_record: std::time::Duration::from_secs(600),
+            last_seen_retention: std::time::Duration::from_secs(30 * 86_400),
         })
         .router();
 
