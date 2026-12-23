@@ -34,13 +34,14 @@ use std::time::Duration;
 use mansio_core::api::{Claimed, Published, WorkItem, WorkItems, WorkState};
 use mansio_core::{
     AlertEvent, AlertFact, Broker, BrokerError, Caller, ConsumerName, Envelope, EventId,
-    IdempotencyKey, ItemId, LeaseId, Next, Principal, Segment, Sink, SystemLog, TenantId,
-    Timestamp, Topic, WorkEvent, WorkFact,
+    IdempotencyKey, ItemId, LeaseId, Next, Segment, Sink, SystemLog, TenantId, Timestamp, Topic,
+    WorkEvent, WorkFact,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
+use crate::auth::Who;
 use crate::clock::Clock;
 use crate::error::ApiError;
 use crate::facts::Facts;
@@ -847,7 +848,7 @@ impl Engine {
         &self,
         tenant: &TenantId,
         queue: &Segment,
-        principal: &Principal,
+        principal: &Who,
         consumer: &ConsumerName,
     ) -> Result<Option<Claimed>, ApiError> {
         let mut held = self.lock(tenant).await?;
@@ -859,7 +860,7 @@ impl Engine {
             .map(|(id, item, lease)| (id.clone(), item.message.clone(), lease.clone()));
         if let Some((id, message, lease)) = existing {
             return self
-                .give_again(&mut held, tenant, queue, id, message, lease, now)
+                .give_again(&mut held, tenant, queue, id, message, lease, principal, now)
                 .await
                 .map(Some);
         }
@@ -876,13 +877,16 @@ impl Engine {
         let lease = Lease {
             fingerprint: lease_id.fingerprint(),
             id: Some(Remembered(lease_id)),
-            holder: principal.clone(),
+            holder: principal.principal.clone(),
+            identity: principal.identity.clone(),
             consumer: consumer.clone(),
             expires_at: now.saturating_add(millis(self.settings.lease)),
             claimed_at: now,
         };
-        self.record_claim(&mut held, tenant, queue, &id, &message, &lease, now)
-            .await?;
+        self.record_claim(
+            &mut held, tenant, queue, &id, &message, &lease, principal, now,
+        )
+        .await?;
         held.queue_mut(queue)
             .set_phase(&id, Phase::Leased(lease.clone()));
         Ok(Some(Claimed {
@@ -906,22 +910,24 @@ impl Engine {
         item: &ItemId,
         message: &Envelope,
         lease: &Lease,
+        holder: &Who,
         now: i64,
     ) -> Result<(), ApiError> {
         let mut data = WorkFact::new(queue.clone(), message.id, message.attempt.unwrap_or(1));
         data.lease = Some(lease.fingerprint);
-        data.holder = Some(lease.holder.clone());
+        data.set_holder(lease.holder.clone(), lease.identity.clone());
         data.consumer = Some(lease.consumer.clone());
         data.expires_at = Some(timestamp(lease.expires_at)?);
         let fact = self
             .facts
-            .work(tenant, WorkEvent::Claimed, &lease.holder, now, item, &data)?;
+            .work(tenant, WorkEvent::Claimed, holder, now, item, &data)?;
         self.append(held, fact).await?;
         Ok(())
     }
 
     /// The lease a consumer already holds, handed to it again. `now` is the
-    /// time of the pull.
+    /// time of the pull. A lease read back without its holder's issuer and
+    /// subject gets them here.
     #[expect(
         clippy::too_many_arguments,
         reason = "the state, the item and the lease"
@@ -934,6 +940,7 @@ impl Engine {
         item: ItemId,
         message: Envelope,
         lease: Lease,
+        holder: &Who,
         now: i64,
     ) -> Result<Claimed, ApiError> {
         let expires_at = timestamp(lease.expires_at)?;
@@ -951,9 +958,11 @@ impl Engine {
         let renewed = Lease {
             fingerprint: lease_id.fingerprint(),
             id: Some(Remembered(lease_id)),
+            holder: holder.principal.clone(),
+            identity: holder.identity.clone(),
             ..lease
         };
-        self.record_claim(held, tenant, queue, &item, &message, &renewed, now)
+        self.record_claim(held, tenant, queue, &item, &message, &renewed, holder, now)
             .await?;
         held.queue_mut(queue)
             .set_phase(&item, Phase::Leased(renewed.clone()));
@@ -1008,7 +1017,7 @@ impl Engine {
                     self.settings.lease_max,
                     not_after,
                 ),
-                ..lease.clone()
+                ..lease.held_as(principal)
             };
             let data = lease_fact(queue, open, &extended);
             let fact = self
@@ -1043,7 +1052,7 @@ impl Engine {
         let fact = {
             let open = open_item(&held, queue, item)?;
             let lease = held_lease(open, holder, now)?;
-            let data = lease_fact(queue, open, lease);
+            let data = lease_fact(queue, open, &lease.held_as(principal));
             self.facts
                 .work(tenant, WorkEvent::Acked, principal, now, item, &data)?
         };
@@ -1119,6 +1128,8 @@ impl Engine {
             published_at: None,
             publisher: None,
             holder: None,
+            holder_issuer: None,
+            holder_subject: None,
             consumer: None,
             expires_at: None,
             claimable_at: None,
@@ -1177,7 +1188,7 @@ impl Engine {
             let open = open_item(held, queue, item)?;
             let lease = held_lease(open, holder, now)?;
             let (next, retry_at) = self.decide(open.attempt(), now);
-            let mut data = lease_fact(queue, open, lease);
+            let mut data = lease_fact(queue, open, &lease.held_as(principal));
             data.reason = Some(reason.to_owned());
             data.next = Some(next);
             data.retry_at = retry_at.map(timestamp).transpose()?;
@@ -1230,7 +1241,7 @@ impl Engine {
             let lease = held_lease(open, holder, now)?;
             (
                 open.releases.saturating_add(1),
-                lease_fact(queue, open, lease),
+                lease_fact(queue, open, &lease.held_as(principal)),
             )
         };
         if count > self.settings.release_max_in_a_row {
@@ -1284,7 +1295,7 @@ impl Engine {
         &self,
         tenant: &TenantId,
         alert: EventId,
-        principal: &Principal,
+        principal: &Who,
     ) -> Result<Published, ApiError> {
         let mut held = self.lock(tenant).await?;
         let now = self.clock.now_millis();
@@ -1298,7 +1309,9 @@ impl Engine {
         }
         let data = AlertFact {
             alert_id: alert,
-            acknowledged_by: Some(principal.clone()),
+            acknowledged_by: Some(principal.principal.clone()),
+            acknowledged_by_issuer: principal.identity.as_ref().map(|id| id.issuer.clone()),
+            acknowledged_by_subject: principal.identity.as_ref().map(|id| id.subject.clone()),
             acknowledged_at: Some(timestamp(now)?),
             surfaced_at: None,
         };
@@ -1537,6 +1550,8 @@ impl Engine {
         let data = AlertFact {
             alert_id: alert,
             acknowledged_by: None,
+            acknowledged_by_issuer: None,
+            acknowledged_by_subject: None,
             acknowledged_at: None,
             surfaced_at: Some(timestamp(now)?),
         };
@@ -1569,7 +1584,7 @@ impl Engine {
     pub(crate) async fn end_leases_of(
         &self,
         tenant: &TenantId,
-        holder: &Principal,
+        holder: &Who,
         why: LeaseEnd,
     ) -> Result<usize, ApiError> {
         let mut held = self.lock(tenant).await?;
@@ -1578,7 +1593,7 @@ impl Engine {
         for (queue, items) in &held.queues {
             for (id, item) in items.iter() {
                 if let Phase::Leased(lease) = &item.phase
-                    && lease.holder == *holder
+                    && lease.is_held_by(holder)
                     && lease.expires_at > now
                 {
                     leases.push((queue.clone(), id.clone(), lease.claimed_at));
@@ -1808,6 +1823,8 @@ fn work_item(
         published_at: message.time.clone(),
         publisher: Some(message.principal.clone()),
         holder: None,
+        holder_issuer: None,
+        holder_subject: None,
         consumer: None,
         expires_at: None,
         claimable_at: None,
@@ -1816,6 +1833,8 @@ fn work_item(
     match &item.phase {
         Phase::Leased(lease) => {
             view.holder = Some(lease.holder.clone());
+            view.holder_issuer = lease.identity.as_ref().map(|id| id.issuer.clone());
+            view.holder_subject = lease.identity.as_ref().map(|id| id.subject.clone());
             view.consumer = Some(lease.consumer.clone());
             view.expires_at = Some(timestamp(lease.expires_at)?);
         }
@@ -1861,7 +1880,7 @@ fn extended_expiry(
 fn lease_fact(queue: &Segment, item: &Item, lease: &Lease) -> WorkFact {
     let mut data = WorkFact::new(queue.clone(), item.message.id, item.attempt());
     data.lease = Some(lease.fingerprint);
-    data.holder = Some(lease.holder.clone());
+    data.set_holder(lease.holder.clone(), lease.identity.clone());
     data.consumer = Some(lease.consumer.clone());
     data.expires_at = Timestamp::from_unix_millis(lease.expires_at).ok();
     data

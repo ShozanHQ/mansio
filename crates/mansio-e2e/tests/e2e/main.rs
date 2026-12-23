@@ -93,6 +93,8 @@ async fn a_published_envelope_is_polled_back_with_every_field_intact() -> anyhow
     expected["topic"] = json!("facts.builds");
     expected["principalkind"] = json!("service");
     expected["principalname"] = json!("mansio");
+    expected["principalissuer"] = json!("local");
+    expected["principalsubject"] = json!("admin");
     assert_eq!(serde_json::to_value(&published.envelope)?, expected);
 
     let offset = offset_of(&published)?;
