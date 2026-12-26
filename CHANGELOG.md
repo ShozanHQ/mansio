@@ -4,7 +4,7 @@ All notable changes to mansio are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
-
+## [0.1.0] - 2026-12-26
 ### Added
 
 - A lease is held by an issuer and subject, not by a name: `work_pull` (which gives a consumer the lease it holds), `work_extend`, `work_ack`, `work_fail`, `work_release` and the ending of a principal's leases on a revoke or a block compare the pair, so two principals that read as the same `kind:name` under two issuers do not share a lease. Every `facts.work` fact that has a holder, `work_list` and `work_show` carry `holder_issuer` and `holder_subject` beside `holder`; every envelope the server stamps from a credential carries `principalissuer` and `principalsubject` beside `principalkind` and `principalname`, and a request body that sets either is refused; an acknowledged alert carries `acknowledged_by_issuer` and `acknowledged_by_subject`, and a block or unblock `by_issuer` and `by_subject`. The bootstrap token is the issuer `local` and the subject `admin`. What was written before has only the name and still reads, and a lease held at the upgrade keeps its holder. See [docs/principals.md](docs/principals.md). Upgrading: a server or `mansio` binary from before refuses an envelope that carries the pair, so upgrade every server that shares a broker together, with the clients that read envelopes; going back is not supported once a newer server has published.
