@@ -513,6 +513,11 @@ fn longest_end(target: &Target, claim: &mansio_core::api::Claimed) -> anyhow::Re
     Ok(millis(&claim.expires_at)? - lease_millis(target) + max)
 }
 
+/// How many leases the long extension asks for. Nothing waits for this lease
+/// to end: it is room for a slow machine between the extension and the pulls
+/// that need it live.
+const LONG_LEASES: u32 = 20;
+
 /// Done criterion 1: the holder extends its lease, to now plus the lease
 /// setting or to a duration it asks for, and the `extended` fact says where it
 /// ends. Anyone else is refused as for an ack, and nothing changes.
@@ -520,10 +525,13 @@ fn longest_end(target: &Target, claim: &mansio_core::api::Claimed) -> anyhow::Re
 async fn the_holder_extends_its_lease_and_anyone_else_is_refused_as_for_an_ack()
 -> anyhow::Result<()> {
     let target = Target::start().await?;
-    let lease = target.lease().as_secs();
+    let asked = target.lease() * LONG_LEASES;
+    // The long extension is asked for inside the lease the default extension
+    // gave, which can end up to two leases after the claim.
     ensure!(
-        target.lease_max() >= target.lease() * 3,
-        "the test asks for three leases"
+        target.lease_max() >= target.lease() * (LONG_LEASES + 2),
+        "the test asks for {} leases",
+        LONG_LEASES + 2
     );
     target.work_publish(QUEUE, &job(1)).await?;
     let started = Instant::now();
@@ -574,7 +582,16 @@ async fn the_holder_extends_its_lease_and_anyone_else_is_refused_as_for_an_ack()
     // By the lease setting from now: the end moves by how long the holder
     // waited, no more.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let by_default = target.extend_claim(QUEUE, &claim, None).await?;
+    let by_default = target
+        .extend_claim(QUEUE, &claim, None)
+        .await
+        .with_context(|| {
+            format!(
+                "the default extension, {:?} after the claim was asked for, with a lease of {:?}",
+                started.elapsed(),
+                target.lease()
+            )
+        })?;
     assert_eq!(
         by_default.envelope.event_type.as_str(),
         "mansio.work.extended"
@@ -588,17 +605,29 @@ async fn the_holder_extends_its_lease_and_anyone_else_is_refused_as_for_an_ack()
     assert!(moved <= waited, "the end moved {moved} ms in {waited} ms");
 
     // To a duration of its own, from now.
-    let long = target.extend_claim(QUEUE, &claim, Some(lease * 3)).await?;
+    let before_long = Instant::now();
+    let long = target
+        .extend_claim(QUEUE, &claim, Some(asked.as_secs()))
+        .await
+        .with_context(|| {
+            format!(
+                "the long extension, {:?} after the claim was asked for, with a lease of {:?}",
+                started.elapsed(),
+                target.lease()
+            )
+        })?;
     let long_end = extended_to(&long)?;
     let moved = long_end - first_end;
     let waited = i64::try_from(started.elapsed().as_millis())? + ROUNDING;
+    let leases_moved = i64::from(LONG_LEASES - 1) * lease_millis(&target);
     assert!(
-        moved >= 2 * lease_millis(&target) && moved <= 2 * lease_millis(&target) + waited,
+        moved >= leases_moved && moved <= leases_moved + waited,
         "the end moved {moved} ms"
     );
     // Never to an earlier end than the lease already has.
     let shorter = target.extend_claim(QUEUE, &claim, Some(1)).await?;
     assert_eq!(extended_to(&shorter)?, long_end);
+    let extended = Instant::now();
 
     // The fact says which lease, whose and where it ends, and not its id.
     let facts = target.read("facts.work").await?;
@@ -617,6 +646,39 @@ async fn the_holder_extends_its_lease_and_anyone_else_is_refused_as_for_an_ack()
     for fact in &facts {
         assert!(!serde_json::to_string(fact)?.contains(&id));
     }
+
+    // Past where the first lease ended, and past the backoff the item would
+    // sit in had the extension been dropped, it still holds: nobody else is
+    // given the item, nothing expired, and the holder is told the end it has
+    // now. The four calls come first with nothing slow between them, and
+    // nothing they answer is judged until the time they took is known: a run
+    // too slow to judge the server says so, not that the server is at fault.
+    let wait = target.lease() + target.backoff(1) + target.settle();
+    tokio::time::sleep(wait.saturating_sub(extended.elapsed())).await;
+    let other = target.pull(QUEUE, "other").await?;
+    let held = target.pull(QUEUE, "worker").await?;
+    let transitions = target.work_transitions().await?;
+    let acked = target.ack_claim(QUEUE, &claim).await;
+    let passed = before_long.elapsed();
+    let times = format!(
+        "{passed:?} passed since the long extension was sent, which asked for {asked:?}; \
+         the first lease ended at {first_end} ms and the extended one at {long_end} ms"
+    );
+    ensure!(
+        passed < asked,
+        "too much time passed to judge the server: {times}"
+    );
+    assert!(other.is_none(), "another consumer was given the item");
+    let held = held.with_context(|| format!("the holder's pull found no lease: {times}"))?;
+    assert_eq!(held.lease_id, claim.lease_id);
+    assert_eq!(millis(&held.expires_at)?, long_end);
+    assert!(!transitions.iter().any(|t| t == "expired"));
+
+    // It acks once, and a done item is not extended.
+    acked?;
+    let (status, _) = target.extend(QUEUE, &item, "worker", &id, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     if let Some(recorded) = target.sink_records()? {
         let in_sink: Vec<_> = recorded
             .iter()
@@ -630,29 +692,6 @@ async fn the_holder_extends_its_lease_and_anyone_else_is_refused_as_for_an_ack()
             .collect();
         assert_eq!(in_sink, on_topic, "the sink recorded each extension");
     }
-
-    // Past where the first lease ended it still holds: nobody else is given
-    // the item, nothing expired, and the holder is told the end it has now.
-    tokio::time::sleep(target.lease() + target.settle()).await;
-    assert!(target.pull(QUEUE, "other").await?.is_none());
-    let held = target
-        .pull(QUEUE, "worker")
-        .await?
-        .context("the lease it holds")?;
-    assert_eq!(held.lease_id, claim.lease_id);
-    assert_eq!(millis(&held.expires_at)?, long_end);
-    assert!(
-        !target
-            .work_transitions()
-            .await?
-            .iter()
-            .any(|t| t == "expired")
-    );
-
-    // It acks once, and a done item is not extended.
-    target.ack_claim(QUEUE, &claim).await?;
-    let (status, _) = target.extend(QUEUE, &item, "worker", &id, None).await?;
-    assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
 }
 
